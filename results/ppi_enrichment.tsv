@@ -1,0 +1,2 @@
+number_of_nodes	number_of_edges	average_node_degree	local_clustering_coefficient	expected_number_of_edges	p_value
+15	101	13.47	0.965	47	4.31e-12
