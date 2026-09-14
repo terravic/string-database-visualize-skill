@@ -13,7 +13,7 @@ CLI_PATH = os.path.abspath(
 class TestLiveSmoke(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.test_dir = "/tmp/string_smoke_tests"
+        cls.test_dir = os.path.join(os.path.dirname(__file__), "..", "results", "smoke_test_outputs")
         os.makedirs(cls.test_dir, exist_ok=True)
 
     @classmethod
