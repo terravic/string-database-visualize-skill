@@ -1,0 +1,971 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Human Cancer &amp; Cell Cycle Pathway Interaction Dashboard</title>
+<style>
+  :root {
+    --bg-primary: #ffffff;
+    --bg-secondary: #f8fafc;
+    --bg-card: #ffffff;
+    --border-color: #e2e8f0;
+    --text-primary: #0f172a;
+    --text-secondary: #475569;
+    --text-muted: #64748b;
+    --accent-blue: #2563eb;
+    --accent-hover: #1d4ed8;
+    --badge-bg: #eff6ff;
+    --badge-text: #1d4ed8;
+    --card-shadow: 0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1);
+    --table-header: #f1f5f9;
+    --table-hover: #f8fafc;
+    --bar-bg: #dbeafe;
+    --bar-fill: #3b82f6;
+    --node-fill: #3b82f6;
+    --node-stroke: #1d4ed8;
+    --edge-stroke: #94a3b8;
+    --graph-bg: #f8fafc;
+  }
+
+  [data-theme="dark"] {
+    --bg-primary: #0b0f19;
+    --bg-secondary: #111827;
+    --bg-card: #1f2937;
+    --border-color: #374151;
+    --text-primary: #f9fafb;
+    --text-secondary: #d1d5db;
+    --text-muted: #9ca3af;
+    --accent-blue: #3b82f6;
+    --accent-hover: #60a5fa;
+    --badge-bg: #1e293b;
+    --badge-text: #93c5fd;
+    --card-shadow: 0 1px 3px 0 rgb(0 0 0 / 0.3), 0 1px 2px -1px rgb(0 0 0 / 0.2);
+    --table-header: #1e293b;
+    --table-hover: #26334d;
+    --bar-bg: #1e3a8a;
+    --bar-fill: #60a5fa;
+    --node-fill: #60a5fa;
+    --node-stroke: #93c5fd;
+    --edge-stroke: #475569;
+    --graph-bg: #111827;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background-color: var(--bg-secondary);
+    color: var(--text-primary);
+    line-height: 1.5;
+    padding: 1.5rem;
+    transition: background-color 0.2s ease, color 0.2s ease;
+  }
+
+  .dashboard-container {
+    max-width: 1440px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 1.5rem;
+  }
+
+  /* Header */
+  .dashboard-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    background-color: var(--bg-card);
+    padding: 1.25rem 1.5rem;
+    border-radius: 0.75rem;
+    border: 1px solid var(--border-color);
+    box-shadow: var(--card-shadow);
+  }
+
+  .header-titles h1 {
+    font-size: 1.35rem;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .header-titles p {
+    font-size: 0.875rem;
+    color: var(--text-secondary);
+    margin-top: 0.25rem;
+  }
+
+  .header-controls {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+  }
+
+  .theme-toggle-btn {
+    background: transparent;
+    border: 1px solid var(--border-color);
+    border-radius: 0.5rem;
+    padding: 0.5rem;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-primary);
+    transition: background-color 0.15s ease;
+    width: 2.5rem;
+    height: 2.5rem;
+  }
+
+  .theme-toggle-btn:hover {
+    background-color: var(--bg-secondary);
+  }
+
+  .theme-toggle-btn svg {
+    width: 1.25rem;
+    height: 1.25rem;
+    fill: currentColor;
+  }
+
+  /* Metrics Grid */
+  .metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 1rem;
+  }
+
+  .metric-card {
+    background-color: var(--bg-card);
+    padding: 1rem 1.25rem;
+    border-radius: 0.75rem;
+    border: 1px solid var(--border-color);
+    box-shadow: var(--card-shadow);
+  }
+
+  .metric-label {
+    font-size: 0.8rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+  }
+
+  .metric-value {
+    font-size: 1.6rem;
+    font-weight: 700;
+    color: var(--text-primary);
+    margin-top: 0.25rem;
+  }
+
+  .metric-subtext {
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+    margin-top: 0.2rem;
+  }
+
+  /* Content Layout */
+  .content-layout {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 1.5rem;
+  }
+
+  @media (min-width: 1024px) {
+    .content-layout {
+      grid-template-columns: 1.15fr 0.85fr;
+    }
+  }
+
+  .card {
+    background-color: var(--bg-card);
+    border-radius: 0.75rem;
+    border: 1px solid var(--border-color);
+    box-shadow: var(--card-shadow);
+    padding: 1.25rem;
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .card-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border-bottom: 1px solid var(--border-color);
+    padding-bottom: 0.75rem;
+  }
+
+  .card-header h2 {
+    font-size: 1.1rem;
+    font-weight: 600;
+  }
+
+  /* Interactive Network Graph */
+  .graph-wrapper {
+    position: relative;
+    width: 100%;
+    height: 480px;
+    background-color: var(--graph-bg);
+    border-radius: 0.5rem;
+    border: 1px solid var(--border-color);
+    overflow: hidden;
+  }
+
+  canvas#networkCanvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+    cursor: grab;
+  }
+
+  canvas#networkCanvas:active {
+    cursor: grabbing;
+  }
+
+  .graph-controls {
+    position: absolute;
+    bottom: 0.75rem;
+    left: 0.75rem;
+    right: 0.75rem;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    background: rgba(255, 255, 255, 0.85);
+    backdrop-filter: blur(4px);
+    padding: 0.5rem 0.75rem;
+    border-radius: 0.375rem;
+    border: 1px solid var(--border-color);
+    font-size: 0.8rem;
+  }
+
+  [data-theme="dark"] .graph-controls {
+    background: rgba(31, 41, 55, 0.85);
+  }
+
+  .score-slider-group {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .score-slider-group input {
+    width: 100px;
+  }
+
+  /* Protein Chips */
+  .protein-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    max-height: 140px;
+    overflow-y: auto;
+    padding-right: 0.25rem;
+  }
+
+  .protein-chip {
+    background-color: var(--badge-bg);
+    color: var(--badge-text);
+    border: 1px solid var(--border-color);
+    padding: 0.25rem 0.6rem;
+    border-radius: 0.375rem;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .protein-chip:hover {
+    filter: brightness(0.92);
+    transform: translateY(-1px);
+  }
+
+  /* Table Controls */
+  .table-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    justify-content: space-between;
+  }
+
+  .search-input, .category-select {
+    padding: 0.45rem 0.75rem;
+    border-radius: 0.375rem;
+    border: 1px solid var(--border-color);
+    background-color: var(--bg-primary);
+    color: var(--text-primary);
+    font-size: 0.85rem;
+  }
+
+  .search-input {
+    flex: 1;
+    min-width: 180px;
+  }
+
+  .btn-export {
+    padding: 0.45rem 0.75rem;
+    border-radius: 0.375rem;
+    border: 1px solid var(--border-color);
+    background-color: var(--bg-secondary);
+    color: var(--text-primary);
+    font-size: 0.85rem;
+    cursor: pointer;
+    font-weight: 600;
+  }
+
+  .btn-export:hover {
+    background-color: var(--table-header);
+  }
+
+  .table-wrapper {
+    overflow-x: auto;
+    max-height: 480px;
+    border: 1px solid var(--border-color);
+    border-radius: 0.5rem;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.85rem;
+    text-align: left;
+  }
+
+  th {
+    background-color: var(--table-header);
+    padding: 0.6rem 0.75rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    border-bottom: 1px solid var(--border-color);
+  }
+
+  td {
+    padding: 0.6rem 0.75rem;
+    border-bottom: 1px solid var(--border-color);
+  }
+
+  tr:hover td {
+    background-color: var(--table-hover);
+  }
+
+  .category-pill {
+    display: inline-block;
+    padding: 0.15rem 0.45rem;
+    border-radius: 0.25rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+    background-color: var(--badge-bg);
+    color: var(--badge-text);
+  }
+
+  .fdr-bar-container {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .fdr-bar {
+    height: 0.5rem;
+    border-radius: 0.25rem;
+    background-color: var(--bar-fill);
+    min-width: 4px;
+  }
+
+  /* Modal */
+  .modal-overlay {
+    display: none;
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background-color: rgba(0, 0, 0, 0.5);
+    z-index: 100;
+    justify-content: center;
+    align-items: center;
+    padding: 1rem;
+  }
+
+  .modal-overlay.active {
+    display: flex;
+  }
+
+  .modal-content {
+    background-color: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: 0.75rem;
+    max-width: 600px;
+    width: 100%;
+    max-height: 85vh;
+    overflow-y: auto;
+    padding: 1.5rem;
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+    box-shadow: 0 20px 25px -5px rgb(0 0 0 / 0.2);
+  }
+
+  .modal-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border-bottom: 1px solid var(--border-color);
+    padding-bottom: 0.5rem;
+  }
+
+  .close-btn {
+    background: transparent;
+    border: none;
+    font-size: 1.25rem;
+    cursor: pointer;
+    color: var(--text-muted);
+  }
+</style>
+</head>
+<body>
+<div class="dashboard-container">
+  
+  <!-- Header -->
+  <header class="dashboard-header">
+    <div class="header-titles">
+      <h1>Human Cancer &amp; Cell Cycle Pathway Interaction Dashboard</h1>
+      <p>STRING Database API v12.0 Interactive Analysis Suite</p>
+    </div>
+    <div class="header-controls">
+      <button class="theme-toggle-btn" id="themeToggle" title="Toggle Light/Dark Theme" aria-label="Toggle Theme">
+        <!-- Sun Icon -->
+        <svg id="sunIcon" style="display:none;" viewBox="0 0 24 24">
+          <path d="M12 7c-2.76 0-5 2.24-5 5s2.24 5 5 5 5-2.24 5-5-2.24-5-5-5zM2 13h2c.55 0 1-.45 1-1s-.45-1-1-1H2c-.55 0-1 .45-1 1s.45 1 1 1zm18 0h2c.55 0 1-.45 1-1s-.45-1-1-1h-2c-.55 0-1 .45-1 1s.45 1 1 1zM11 2v2c0 .55.45 1 1 1s1-.45 1-1V2c0-.55-.45-1-1-1s-1 .45-1 1zm0 18v2c0 .55.45 1 1 1s1-.45 1-1v-2c0-.55-.45-1-1-1s-1 .45-1 1zM5.99 4.58c-.39-.39-1.03-.39-1.41 0s-.39 1.03 0 1.41l1.06 1.06c.39.39 1.03.39 1.41 0s.39-1.03 0-1.41L5.99 4.58zm12.37 12.37c-.39-.39-1.03-.39-1.41 0s-.39 1.03 0 1.41l1.06 1.06c.39.39 1.03.39 1.41 0s.39-1.03 0-1.41l-1.06-1.06zm1.06-10.96c.39-.39.39-1.03 0-1.41s-1.03-.39-1.41 0l-1.06 1.06c-.39.39-.39 1.03 0 1.41s1.03.39 1.41 0l1.06-1.06zM7.05 18.36l-1.06 1.06c-.39.39-.39 1.03 0 1.41s1.03.39 1.41 0l1.06-1.06c.39-.39.39-1.03 0-1.41s-1.03-.39-1.41 0z"/>
+        </svg>
+        <!-- Moon Icon -->
+        <svg id="moonIcon" viewBox="0 0 24 24">
+          <path d="M12.3 2a10 10 0 0 0-.19 20 10.04 10.04 0 0 0 9.95-8.82 1 1 0 0 0-1.16-1.11 8.01 8.01 0 0 1-9.71-9.71 1 1 0 0 0-1.11-1.16A10.08 10.08 0 0 0 12.3 2z"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- Metrics Grid -->
+  <section class="metrics-grid">
+    <div class="metric-card">
+      <div class="metric-label">Mapped Proteins</div>
+      <div class="metric-value">15</div>
+      <div class="metric-subtext">Input Query Proteins</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">Interactions (Edges)</div>
+      <div class="metric-value">101</div>
+      <div class="metric-subtext">Expected: 47</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">Average Node Degree</div>
+      <div class="metric-value">13.47</div>
+      <div class="metric-subtext">Interactions per protein</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">PPI Enrichment P-Value</div>
+      <div class="metric-value">4.31e-12</div>
+      <div class="metric-subtext">Statistical Significance</div>
+    </div>
+  </section>
+
+  <!-- Content Layout -->
+  <main class="content-layout">
+    
+    <!-- Left: Interactive Network -->
+    <div class="card">
+      <div class="card-header">
+        <h2>Protein Interaction Network</h2>
+        <span class="category-pill" id="edgeCounter">0 Edges Displayed</span>
+      </div>
+      
+      <div class="graph-wrapper">
+        <canvas id="networkCanvas"></canvas>
+        <div class="graph-controls">
+          <div class="score-slider-group">
+            <label for="scoreSlider">Min Confidence:</label>
+            <input type="range" id="scoreSlider" min="400" max="900" step="50" value="400">
+            <span id="scoreVal" style="font-family:monospace;font-weight:600;">0.400</span>
+          </div>
+          <button class="btn-export" id="btnResetView" style="padding:0.25rem 0.5rem;font-size:0.75rem;">Reset View</button>
+        </div>
+      </div>
+
+      <div class="card-header" style="border-bottom:none; padding-bottom:0;">
+        <h2>Seed Proteins (15)</h2>
+      </div>
+      <div class="protein-chips" id="proteinChips">
+        <!-- Rendered via JS -->
+      </div>
+    </div>
+
+    <!-- Right: Functional Enrichment -->
+    <div class="card">
+      <div class="card-header">
+        <h2>Functional Enrichment</h2>
+        <span class="category-pill" id="enrichmentCount">0 Terms</span>
+      </div>
+
+      <div class="table-controls">
+        <input type="text" class="search-input" id="tableSearch" placeholder="Search pathways, GO terms...">
+        <select class="category-select" id="categoryFilter">
+          <option value="ALL">All Categories</option>
+          <!-- Categories via JS -->
+        </select>
+        <button class="btn-export" id="btnExportCSV">Export CSV</button>
+      </div>
+
+      <div class="table-wrapper">
+        <table id="enrichmentTable">
+          <thead>
+            <tr>
+              <th>Category</th>
+              <th>Term / Description</th>
+              <th>FDR</th>
+              <th>Genes</th>
+            </tr>
+          </thead>
+          <tbody id="enrichmentTbody">
+            <!-- Rows via JS -->
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+  </main>
+</div>
+
+<!-- Protein Detail Modal -->
+<div class="modal-overlay" id="proteinModal">
+  <div class="modal-content">
+    <div class="modal-header">
+      <h2 id="modalTitle">Protein Details</h2>
+      <button class="close-btn" id="closeModal">&times;</button>
+    </div>
+    <div id="modalBody">
+      <!-- Body via JS -->
+    </div>
+  </div>
+</div>
+
+<script>
+  const appData = {"title": "Human Cancer & Cell Cycle Pathway Interaction Dashboard", "ppi": {"nodes": "15", "edges": "101", "expectedEdges": "47", "avgDegree": "13.47", "pValue": "4.31e-12"}, "proteins": [{"queryItem": "TP53", "preferredName": "TP53", "stringId": "9606.ENSP00000269305", "annotation": "Cellular tumor antigen p53; Acts as a tumor suppressor in many tumor types; induces growth arrest or apoptosis depending on the physiological circumstances and cell type. Involved in cell cycle regulation as a trans-activator that acts to negatively regulate cell division by controlling a set of genes required for this process. One of the activated genes is an inhibitor of cyclin-dependent kinases. Apoptosis induction seems to be mediated either by stimulation of BAX and FAS antigen expression, or by repression of Bcl-2 expression. Its pro-apoptotic activity is activated via its intera [...]", "ncbiTaxonId": "9606", "taxonName": "Homo sapiens"}, {"queryItem": "MDM2", "preferredName": "MDM2", "stringId": "9606.ENSP00000258149", "annotation": "E3 ubiquitin-protein ligase Mdm2; E3 ubiquitin-protein ligase that mediates ubiquitination of p53/TP53, leading to its degradation by the proteasome. Inhibits p53/TP53- and p73/TP73-mediated cell cycle arrest and apoptosis by binding its transcriptional activation domain. Also acts as a ubiquitin ligase E3 toward itself and ARRB1. Permits the nuclear export of p53/TP53. Promotes proteasome-dependent ubiquitin-independent degradation of retinoblastoma RB1 protein. Inhibits DAXX-mediated apoptosis by inducing its ubiquitination and degradation. Component of the TRIM28/KAP1-MDM2-p53/TP53  [...]", "ncbiTaxonId": "9606", "taxonName": "Homo sapiens"}, {"queryItem": "CDKN1A", "preferredName": "CDKN1A", "stringId": "9606.ENSP00000384849", "annotation": "Cyclin-dependent kinase inhibitor 1; May be involved in p53/TP53 mediated inhibition of cellular proliferation in response to DNA damage. Binds to and inhibits cyclin- dependent kinase activity, preventing phosphorylation of critical cyclin-dependent kinase substrates and blocking cell cycle progression. Functions in the nuclear localization and assembly of cyclin D-CDK4 complex and promotes its kinase activity towards RB1. At higher stoichiometric ratios, inhibits the kinase activity of the cyclin D- CDK4 complex. Inhibits DNA synthesis by DNA polymerase delta by competing with POLD3  [...]", "ncbiTaxonId": "9606", "taxonName": "Homo sapiens"}, {"queryItem": "RB1", "preferredName": "RB1", "stringId": "9606.ENSP00000267163", "annotation": "Retinoblastoma-associated protein; Key regulator of entry into cell division that acts as a tumor suppressor. Promotes G0-G1 transition when phosphorylated by CDK3/cyclin-C. Acts as a transcription repressor of E2F1 target genes. The underphosphorylated, active form of RB1 interacts with E2F1 and represses its transcription activity, leading to cell cycle arrest. Directly involved in heterochromatin formation by maintaining overall chromatin structure and, in particular, that of constitutive heterochromatin by stabilizing histone methylation. Recruits and targets histone methyltransfer [...]", "ncbiTaxonId": "9606", "taxonName": "Homo sapiens"}, {"queryItem": "E2F1", "preferredName": "E2F1", "stringId": "9606.ENSP00000345571", "annotation": "Transcription factor E2F1; Transcription activator that binds DNA cooperatively with DP proteins through the E2 recognition site, 5'-TTTC[CG]CGC-3' found in the promoter region of a number of genes whose products are involved in cell cycle regulation or in DNA replication. The DRTF1/E2F complex functions in the control of cell-cycle progression from G1 to S phase. E2F1 binds preferentially RB1 in a cell-cycle dependent manner. It can mediate both cell proliferation and TP53/p53-dependent apoptosis. Blocks adipocyte differentiation by binding to specific promoters repressing CEBPA bindi [...]", "ncbiTaxonId": "9606", "taxonName": "Homo sapiens"}, {"queryItem": "ATM", "preferredName": "ATM", "stringId": "9606.ENSP00000278616", "annotation": "Serine-protein kinase ATM; Serine/threonine protein kinase which activates checkpoint signaling upon double strand breaks (DSBs), apoptosis and genotoxic stresses such as ionizing ultraviolet A light (UVA), thereby acting as a DNA damage sensor. Recognizes the substrate consensus sequence [ST]- Q. Phosphorylates 'Ser-139' of histone variant H2AX at double strand breaks (DSBs), thereby regulating DNA damage response mechanism. Also plays a role in pre-B cell allelic exclusion, a process leading to expression of a single immunoglobulin heavy chain allele to enforce clonality and monospec [...]", "ncbiTaxonId": "9606", "taxonName": "Homo sapiens"}, {"queryItem": "CHEK2", "preferredName": "CHEK2", "stringId": "9606.ENSP00000372023", "annotation": "Serine/threonine-protein kinase Chk2; Serine/threonine-protein kinase which is required for checkpoint-mediated cell cycle arrest, activation of DNA repair and apoptosis in response to the presence of DNA double-strand breaks. May also negatively regulate cell cycle progression during unperturbed cell cycles. Following activation, phosphorylates numerous effectors preferentially at the consensus sequence [L-X-R-X-X-S/T]. Regulates cell cycle checkpoint arrest through phosphorylation of CDC25A, CDC25B and CDC25C, inhibiting their activity. Inhibition of CDC25 phosphatase activity leads  [...]", "ncbiTaxonId": "9606", "taxonName": "Homo sapiens"}, {"queryItem": "BRCA1", "preferredName": "BRCA1", "stringId": "9606.ENSP00000418960", "annotation": "Breast cancer type 1 susceptibility protein; E3 ubiquitin-protein ligase that specifically mediates the formation of 'Lys-6'-linked polyubiquitin chains and plays a central role in DNA repair by facilitating cellular responses to DNA damage. It is unclear whether it also mediates the formation of other types of polyubiquitin chains. The E3 ubiquitin-protein ligase activity is required for its tumor suppressor function. The BRCA1-BARD1 heterodimer coordinates a diverse range of cellular pathways such as DNA damage repair, ubiquitination and transcriptional regulation to maintain genomic [...]", "ncbiTaxonId": "9606", "taxonName": "Homo sapiens"}, {"queryItem": "PTEN", "preferredName": "PTEN", "stringId": "9606.ENSP00000361021", "annotation": "Phosphatase and tensin homolog; Tumor suppressor. Acts as a dual-specificity protein phosphatase, dephosphorylating tyrosine-, serine- and threonine- phosphorylated proteins. Also acts as a lipid phosphatase, removing the phosphate in the D3 position of the inositol ring from phosphatidylinositol 3,4,5-trisphosphate, phosphatidylinositol 3,4- diphosphate, phosphatidylinositol 3-phosphate and inositol 1,3,4,5- tetrakisphosphate with order of substrate preference in vitro PtdIns(3,4,5)P3 > PtdIns(3,4)P2 > PtdIns3P > Ins(1,3,4,5)P4. The lipid phosphatase activity is critical for its tumor [...]", "ncbiTaxonId": "9606", "taxonName": "Homo sapiens"}, {"queryItem": "PIK3CA", "preferredName": "PIK3CA", "stringId": "9606.ENSP00000263967", "annotation": "Phosphatidylinositol 4,5-bisphosphate 3-kinase catalytic subunit alpha isoform; Phosphoinositide-3-kinase (PI3K) that phosphorylates PtdIns (Phosphatidylinositol), PtdIns4P (Phosphatidylinositol 4-phosphate) and PtdIns(4,5)P2 (Phosphatidylinositol 4,5-bisphosphate) to generate phosphatidylinositol 3,4,5-trisphosphate (PIP3). PIP3 plays a key role by recruiting PH domain-containing proteins to the membrane, including AKT1 and PDPK1, activating signaling cascades involved in cell growth, survival, proliferation, motility and morphology. Participates in cellular signaling in response to v [...]", "ncbiTaxonId": "9606", "taxonName": "Homo sapiens"}, {"queryItem": "AKT1", "preferredName": "AKT1", "stringId": "9606.ENSP00000451828", "annotation": "RAC-alpha serine/threonine-protein kinase; AKT1 is one of 3 closely related serine/threonine-protein kinases (AKT1, AKT2 and AKT3) called the AKT kinase, and which regulate many processes including metabolism, proliferation, cell survival, growth and angiogenesis. This is mediated through serine and/or threonine phosphorylation of a range of downstream substrates. Over 100 substrate candidates have been reported so far, but for most of them, no isoform specificity has been reported. AKT is responsible of the regulation of glucose uptake by mediating insulin-induced translocation of the [...]", "ncbiTaxonId": "9606", "taxonName": "Homo sapiens"}, {"queryItem": "MTOR", "preferredName": "MTOR", "stringId": "9606.ENSP00000354558", "annotation": "Serine/threonine-protein kinase mTOR; Serine/threonine protein kinase which is a central regulator of cellular metabolism, growth and survival in response to hormones, growth factors, nutrients, energy and stress signals. MTOR directly or indirectly regulates the phosphorylation of at least 800 proteins. Functions as part of 2 structurally and functionally distinct signaling complexes mTORC1 and mTORC2 (mTOR complex 1 and 2). Activated mTORC1 up-regulates protein synthesis by phosphorylating key regulators of mRNA translation and ribosome synthesis. This includes phosphorylation of EIF [...]", "ncbiTaxonId": "9606", "taxonName": "Homo sapiens"}, {"queryItem": "EGFR", "preferredName": "EGFR", "stringId": "9606.ENSP00000275493", "annotation": "Epidermal growth factor receptor; Receptor tyrosine kinase binding ligands of the EGF family and activating several signaling cascades to convert extracellular cues into appropriate cellular responses. Known ligands include EGF, TGFA/TGF-alpha, AREG, epigen/EPGN, BTC/betacellulin, epiregulin/EREG and HBEGF/heparin- binding EGF. Ligand binding triggers receptor homo- and/or heterodimerization and autophosphorylation on key cytoplasmic residues. The phosphorylated receptor recruits adapter proteins like GRB2 which in turn activates complex downstream signaling cascades. Activates at leas [...]", "ncbiTaxonId": "9606", "taxonName": "Homo sapiens"}, {"queryItem": "KRAS", "preferredName": "KRAS", "stringId": "9606.ENSP00000256078", "annotation": "GTPase KRas, N-terminally processed; Ras proteins bind GDP/GTP and possess intrinsic GTPase activity. Plays an important role in the regulation of cell proliferation. Plays a role in promoting oncogenic events by inducing transcriptional silencing of tumor suppressor genes (TSGs) in colorectal cancer (CRC) cells in a ZNF304-dependent manner.", "ncbiTaxonId": "9606", "taxonName": "Homo sapiens"}, {"queryItem": "BRAF", "preferredName": "BRAF", "stringId": "9606.ENSP00000419060", "annotation": "Serine/threonine-protein kinase B-raf; Protein kinase involved in the transduction of mitogenic signals from the cell membrane to the nucleus (Probable). Phosphorylates MAP2K1, and thereby activates the MAP kinase signal transduction pathway. May play a role in the postsynaptic responses of hippocampal neurons ; Belongs to the protein kinase superfamily. TKL Ser/Thr protein kinase family. RAF subfamily.", "ncbiTaxonId": "9606", "taxonName": "Homo sapiens"}], "edges": [{"source": "KRAS", "target": "RB1", "score": 0.433, "escore": 0.066, "dscore": 0.0, "tscore": 0.408, "ascore": 0.056}, {"source": "KRAS", "target": "CHEK2", "score": 0.536, "escore": 0.0, "dscore": 0.0, "tscore": 0.532, "ascore": 0.049}, {"source": "KRAS", "target": "CDKN1A", "score": 0.579, "escore": 0.053, "dscore": 0.0, "tscore": 0.568, "ascore": 0.055}, {"source": "KRAS", "target": "E2F1", "score": 0.591, "escore": 0.0, "dscore": 0.0, "tscore": 0.591, "ascore": 0.0}, {"source": "KRAS", "target": "MDM2", "score": 0.67, "escore": 0.071, "dscore": 0.0, "tscore": 0.651, "ascore": 0.063}, {"source": "KRAS", "target": "ATM", "score": 0.718, "escore": 0.071, "dscore": 0.0, "tscore": 0.702, "ascore": 0.063}, {"source": "KRAS", "target": "BRCA1", "score": 0.721, "escore": 0.0, "dscore": 0.0, "tscore": 0.721, "ascore": 0.0}, {"source": "KRAS", "target": "MTOR", "score": 0.826, "escore": 0.517, "dscore": 0.0, "tscore": 0.651, "ascore": 0.049}, {"source": "KRAS", "target": "AKT1", "score": 0.904, "escore": 0.11, "dscore": 0.0, "tscore": 0.893, "ascore": 0.076}, {"source": "KRAS", "target": "PTEN", "score": 0.936, "escore": 0.099, "dscore": 0.0, "tscore": 0.93, "ascore": 0.078}, {"source": "KRAS", "target": "TP53", "score": 0.949, "escore": 0.0, "dscore": 0.0, "tscore": 0.947, "ascore": 0.074}, {"source": "KRAS", "target": "EGFR", "score": 0.997, "escore": 0.662, "dscore": 0.9, "tscore": 0.918, "ascore": 0.053}, {"source": "KRAS", "target": "PIK3CA", "score": 0.998, "escore": 0.627, "dscore": 0.9, "tscore": 0.951, "ascore": 0.143}, {"source": "KRAS", "target": "BRAF", "score": 0.999, "escore": 0.87, "dscore": 0.9, "tscore": 0.973, "ascore": 0.081}, {"source": "MDM2", "target": "MTOR", "score": 0.598, "escore": 0.0, "dscore": 0.0, "tscore": 0.598, "ascore": 0.0}, {"source": "MDM2", "target": "BRAF", "score": 0.631, "escore": 0.05, "dscore": 0.0, "tscore": 0.619, "ascore": 0.063}, {"source": "MDM2", "target": "PIK3CA", "score": 0.642, "escore": 0.0, "dscore": 0.0, "tscore": 0.621, "ascore": 0.094}, {"source": "MDM2", "target": "BRCA1", "score": 0.794, "escore": 0.0, "dscore": 0.0, "tscore": 0.794, "ascore": 0.0}, {"source": "MDM2", "target": "EGFR", "score": 0.897, "escore": 0.0, "dscore": 0.65, "tscore": 0.718, "ascore": 0.0}, {"source": "MDM2", "target": "PTEN", "score": 0.902, "escore": 0.045, "dscore": 0.4, "tscore": 0.838, "ascore": 0.069}, {"source": "MDM2", "target": "CDKN1A", "score": 0.98, "escore": 0.848, "dscore": 0.0, "tscore": 0.873, "ascore": 0.072}, {"source": "MDM2", "target": "CHEK2", "score": 0.983, "escore": 0.625, "dscore": 0.75, "tscore": 0.837, "ascore": 0.049}, {"source": "MDM2", "target": "E2F1", "score": 0.992, "escore": 0.625, "dscore": 0.0, "tscore": 0.98, "ascore": 0.0}, {"source": "MDM2", "target": "ATM", "score": 0.995, "escore": 0.621, "dscore": 0.75, "tscore": 0.955, "ascore": 0.092}, {"source": "MDM2", "target": "RB1", "score": 0.999, "escore": 0.889, "dscore": 0.9, "tscore": 0.925, "ascore": 0.042}, {"source": "MDM2", "target": "AKT1", "score": 0.999, "escore": 0.891, "dscore": 0.9, "tscore": 0.98, "ascore": 0.0}, {"source": "MDM2", "target": "TP53", "score": 0.999, "escore": 0.999, "dscore": 0.9, "tscore": 0.999, "ascore": 0.116}, {"source": "PIK3CA", "target": "E2F1", "score": 0.4, "escore": 0.0, "dscore": 0.0, "tscore": 0.4, "ascore": 0.0}, {"source": "PIK3CA", "target": "CDKN1A", "score": 0.445, "escore": 0.0, "dscore": 0.0, "tscore": 0.445, "ascore": 0.0}, {"source": "PIK3CA", "target": "ATM", "score": 0.446, "escore": 0.0, "dscore": 0.0, "tscore": 0.404, "ascore": 0.109}, {"source": "PIK3CA", "target": "RB1", "score": 0.478, "escore": 0.0, "dscore": 0.0, "tscore": 0.411, "ascore": 0.15}, {"source": "PIK3CA", "target": "CHEK2", "score": 0.516, "escore": 0.0, "dscore": 0.0, "tscore": 0.507, "ascore": 0.059}, {"source": "PIK3CA", "target": "BRCA1", "score": 0.728, "escore": 0.0, "dscore": 0.0, "tscore": 0.728, "ascore": 0.0}, {"source": "PIK3CA", "target": "TP53", "score": 0.941, "escore": 0.292, "dscore": 0.0, "tscore": 0.92, "ascore": 0.0}, {"source": "PIK3CA", "target": "BRAF", "score": 0.947, "escore": 0.19, "dscore": 0.0, "tscore": 0.931, "ascore": 0.128}, {"source": "PIK3CA", "target": "MTOR", "score": 0.963, "escore": 0.166, "dscore": 0.9, "tscore": 0.592, "ascore": 0.06}, {"source": "PIK3CA", "target": "PTEN", "score": 0.995, "escore": 0.134, "dscore": 0.9, "tscore": 0.949, "ascore": 0.112}, {"source": "PIK3CA", "target": "AKT1", "score": 0.998, "escore": 0.738, "dscore": 0.9, "tscore": 0.951, "ascore": 0.06}, {"source": "PIK3CA", "target": "EGFR", "score": 0.999, "escore": 0.79, "dscore": 0.9, "tscore": 0.976, "ascore": 0.0}, {"source": "RB1", "target": "ATM", "score": 0.449, "escore": 0.0, "dscore": 0.0, "tscore": 0.445, "ascore": 0.049}, {"source": "RB1", "target": "EGFR", "score": 0.52, "escore": 0.0, "dscore": 0.0, "tscore": 0.519, "ascore": 0.042}, {"source": "RB1", "target": "AKT1", "score": 0.586, "escore": 0.045, "dscore": 0.0, "tscore": 0.576, "ascore": 0.06}, {"source": "RB1", "target": "CHEK2", "score": 0.631, "escore": 0.292, "dscore": 0.0, "tscore": 0.37, "ascore": 0.24}, {"source": "RB1", "target": "PTEN", "score": 0.734, "escore": 0.0, "dscore": 0.0, "tscore": 0.715, "ascore": 0.105}, {"source": "RB1", "target": "BRCA1", "score": 0.858, "escore": 0.727, "dscore": 0.0, "tscore": 0.485, "ascore": 0.07}, {"source": "RB1", "target": "CDKN1A", "score": 0.876, "escore": 0.332, "dscore": 0.5, "tscore": 0.658, "ascore": 0.0}, {"source": "RB1", "target": "TP53", "score": 0.936, "escore": 0.51, "dscore": 0.0, "tscore": 0.872, "ascore": 0.064}, {"source": "RB1", "target": "E2F1", "score": 0.999, "escore": 0.999, "dscore": 0.9, "tscore": 0.995, "ascore": 0.067}, {"source": "TP53", "target": "MTOR", "score": 0.874, "escore": 0.466, "dscore": 0.0, "tscore": 0.773, "ascore": 0.0}, {"source": "TP53", "target": "BRAF", "score": 0.887, "escore": 0.0, "dscore": 0.0, "tscore": 0.883, "ascore": 0.076}, {"source": "TP53", "target": "EGFR", "score": 0.943, "escore": 0.329, "dscore": 0.0, "tscore": 0.919, "ascore": 0.0}, {"source": "TP53", "target": "E2F1", "score": 0.986, "escore": 0.51, "dscore": 0.0, "tscore": 0.974, "ascore": 0.0}, {"source": "TP53", "target": "AKT1", "score": 0.994, "escore": 0.184, "dscore": 0.9, "tscore": 0.934, "ascore": 0.049}, {"source": "TP53", "target": "ATM", "score": 0.999, "escore": 0.928, "dscore": 0.9, "tscore": 0.975, "ascore": 0.103}, {"source": "TP53", "target": "CHEK2", "score": 0.999, "escore": 0.833, "dscore": 0.75, "tscore": 0.992, "ascore": 0.072}, {"source": "TP53", "target": "BRCA1", "score": 0.999, "escore": 0.895, "dscore": 0.5, "tscore": 0.999, "ascore": 0.067}, {"source": "TP53", "target": "CDKN1A", "score": 0.999, "escore": 0.925, "dscore": 0.9, "tscore": 0.96, "ascore": 0.0}, {"source": "TP53", "target": "PTEN", "score": 0.999, "escore": 0.748, "dscore": 0.9, "tscore": 0.968, "ascore": 0.067}, {"source": "EGFR", "target": "BRAF", "score": 0.601, "escore": 0.255, "dscore": 0.0, "tscore": 0.486, "ascore": 0.0}, {"source": "EGFR", "target": "ATM", "score": 0.681, "escore": 0.0, "dscore": 0.0, "tscore": 0.681, "ascore": 0.042}, {"source": "EGFR", "target": "E2F1", "score": 0.734, "escore": 0.0, "dscore": 0.0, "tscore": 0.734, "ascore": 0.0}, {"source": "EGFR", "target": "CDKN1A", "score": 0.752, "escore": 0.0, "dscore": 0.0, "tscore": 0.746, "ascore": 0.061}, {"source": "EGFR", "target": "AKT1", "score": 0.792, "escore": 0.64, "dscore": 0.0, "tscore": 0.445, "ascore": 0.042}, {"source": "EGFR", "target": "BRCA1", "score": 0.8, "escore": 0.103, "dscore": 0.0, "tscore": 0.786, "ascore": 0.0}, {"source": "EGFR", "target": "MTOR", "score": 0.802, "escore": 0.181, "dscore": 0.0, "tscore": 0.769, "ascore": 0.042}, {"source": "EGFR", "target": "PTEN", "score": 0.969, "escore": 0.608, "dscore": 0.0, "tscore": 0.925, "ascore": 0.0}, {"source": "ATM", "target": "MTOR", "score": 0.408, "escore": 0.0, "dscore": 0.0, "tscore": 0.343, "ascore": 0.135}, {"source": "ATM", "target": "AKT1", "score": 0.742, "escore": 0.0, "dscore": 0.0, "tscore": 0.742, "ascore": 0.042}, {"source": "ATM", "target": "E2F1", "score": 0.756, "escore": 0.292, "dscore": 0.0, "tscore": 0.67, "ascore": 0.0}, {"source": "ATM", "target": "BRAF", "score": 0.778, "escore": 0.0, "dscore": 0.0, "tscore": 0.778, "ascore": 0.0}, {"source": "ATM", "target": "CDKN1A", "score": 0.807, "escore": 0.0, "dscore": 0.0, "tscore": 0.807, "ascore": 0.0}, {"source": "ATM", "target": "PTEN", "score": 0.897, "escore": 0.0, "dscore": 0.0, "tscore": 0.892, "ascore": 0.087}, {"source": "ATM", "target": "BRCA1", "score": 0.999, "escore": 0.847, "dscore": 0.9, "tscore": 0.999, "ascore": 0.042}, {"source": "ATM", "target": "CHEK2", "score": 0.999, "escore": 0.836, "dscore": 0.5, "tscore": 0.999, "ascore": 0.044}, {"source": "E2F1", "target": "BRAF", "score": 0.467, "escore": 0.057, "dscore": 0.0, "tscore": 0.45, "ascore": 0.055}, {"source": "E2F1", "target": "MTOR", "score": 0.483, "escore": 0.071, "dscore": 0.0, "tscore": 0.448, "ascore": 0.071}, {"source": "E2F1", "target": "CHEK2", "score": 0.594, "escore": 0.0, "dscore": 0.0, "tscore": 0.585, "ascore": 0.062}, {"source": "E2F1", "target": "AKT1", "score": 0.797, "escore": 0.057, "dscore": 0.0, "tscore": 0.782, "ascore": 0.094}, {"source": "E2F1", "target": "PTEN", "score": 0.839, "escore": 0.292, "dscore": 0.0, "tscore": 0.779, "ascore": 0.055}, {"source": "E2F1", "target": "BRCA1", "score": 0.879, "escore": 0.423, "dscore": 0.0, "tscore": 0.775, "ascore": 0.14}, {"source": "E2F1", "target": "CDKN1A", "score": 0.977, "escore": 0.226, "dscore": 0.5, "tscore": 0.947, "ascore": 0.0}, {"source": "MTOR", "target": "CHEK2", "score": 0.464, "escore": 0.127, "dscore": 0.0, "tscore": 0.406, "ascore": 0.049}, {"source": "MTOR", "target": "BRCA1", "score": 0.497, "escore": 0.0, "dscore": 0.0, "tscore": 0.487, "ascore": 0.06}, {"source": "MTOR", "target": "CDKN1A", "score": 0.521, "escore": 0.0, "dscore": 0.0, "tscore": 0.521, "ascore": 0.0}, {"source": "MTOR", "target": "BRAF", "score": 0.654, "escore": 0.073, "dscore": 0.0, "tscore": 0.634, "ascore": 0.062}, {"source": "MTOR", "target": "PTEN", "score": 0.942, "escore": 0.281, "dscore": 0.0, "tscore": 0.922, "ascore": 0.0}, {"source": "MTOR", "target": "AKT1", "score": 0.999, "escore": 0.925, "dscore": 0.9, "tscore": 0.954, "ascore": 0.06}, {"source": "PTEN", "target": "CDKN1A", "score": 0.792, "escore": 0.0, "dscore": 0.0, "tscore": 0.792, "ascore": 0.0}, {"source": "PTEN", "target": "CHEK2", "score": 0.81, "escore": 0.082, "dscore": 0.0, "tscore": 0.802, "ascore": 0.0}, {"source": "PTEN", "target": "BRCA1", "score": 0.821, "escore": 0.0, "dscore": 0.0, "tscore": 0.816, "ascore": 0.067}, {"source": "PTEN", "target": "BRAF", "score": 0.943, "escore": 0.206, "dscore": 0.0, "tscore": 0.927, "ascore": 0.094}, {"source": "PTEN", "target": "AKT1", "score": 0.988, "escore": 0.648, "dscore": 0.0, "tscore": 0.967, "ascore": 0.0}, {"source": "CHEK2", "target": "AKT1", "score": 0.554, "escore": 0.076, "dscore": 0.0, "tscore": 0.524, "ascore": 0.067}, {"source": "CHEK2", "target": "CDKN1A", "score": 0.761, "escore": 0.292, "dscore": 0.0, "tscore": 0.654, "ascore": 0.105}, {"source": "CHEK2", "target": "BRCA1", "score": 0.999, "escore": 0.842, "dscore": 0.5, "tscore": 0.997, "ascore": 0.218}, {"source": "CDKN1A", "target": "BRAF", "score": 0.508, "escore": 0.047, "dscore": 0.0, "tscore": 0.505, "ascore": 0.0}, {"source": "CDKN1A", "target": "BRCA1", "score": 0.809, "escore": 0.292, "dscore": 0.0, "tscore": 0.742, "ascore": 0.0}, {"source": "CDKN1A", "target": "AKT1", "score": 0.995, "escore": 0.776, "dscore": 0.9, "tscore": 0.833, "ascore": 0.0}, {"source": "BRCA1", "target": "BRAF", "score": 0.678, "escore": 0.0, "dscore": 0.0, "tscore": 0.678, "ascore": 0.0}, {"source": "BRCA1", "target": "AKT1", "score": 0.993, "escore": 0.735, "dscore": 0.9, "tscore": 0.786, "ascore": 0.0}, {"source": "BRAF", "target": "AKT1", "score": 0.783, "escore": 0.631, "dscore": 0.0, "tscore": 0.376, "ascore": 0.0}], "enrichment": [{"category": "WikiPathways", "term": "WP2261", "description": "Glioblastoma signaling pathways", "fdr": 2.61e-26, "p_value": 3.35e-29, "geneCount": "13", "inputGenes": "KRAS,MDM2,PIK3CA,RB1,TP53,EGFR,ATM,E2F1,PTEN,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:36251535", "description": "(2023) Clinical decisions by the molecular tumor board on comprehensive genomic profiling tests in Japan: A retrospective observational study.", "fdr": 1.27e-24, "p_value": 2.47e-31, "geneCount": "12", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:32183020", "description": "(2020) The Roles of Cyclin-Dependent Kinases in Cell-Cycle Progression and Therapeutic Strategies in Human Breast Cancer.", "fdr": 1.27e-24, "p_value": 3.95e-31, "geneCount": "14", "inputGenes": "KRAS,PIK3CA,RB1,TP53,EGFR,ATM,E2F1,MTOR,PTEN,CHEK2,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "KEGG", "term": "hsa05214", "description": "Glioma", "fdr": 2.04e-24, "p_value": 6.09e-27, "geneCount": "12", "inputGenes": "KRAS,MDM2,PIK3CA,RB1,TP53,EGFR,E2F1,MTOR,PTEN,CDKN1A,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:36915613", "description": "(2023) Clinical outcome of biomarker-guided therapies in adult patients with tumors of the nervous system.", "fdr": 3.03e-24, "p_value": 1.76e-30, "geneCount": "13", "inputGenes": "KRAS,MDM2,PIK3CA,RB1,EGFR,ATM,MTOR,PTEN,CHEK2,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:35626024", "description": "(2022) Alterations in Molecular Profiles Affecting Glioblastoma Resistance to Radiochemotherapy: Where Does the Good Go?", "fdr": 3.03e-24, "p_value": 2.08e-30, "geneCount": "15", "inputGenes": "KRAS,MDM2,PIK3CA,RB1,TP53,EGFR,ATM,E2F1,MTOR,PTEN,CHEK2,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:36470901", "description": "(2022) Tissue and liquid biopsy profiling reveal convergent tumor evolution and therapy evasion in breast cancer.", "fdr": 3.03e-24, "p_value": 3.3e-30, "geneCount": "12", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:32197306", "description": "(2020) Cancer Genetics and Therapeutic Opportunities in Urologic Practice.", "fdr": 3.03e-24, "p_value": 2.46e-30, "geneCount": "12", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:30927677", "description": "(2019) Genomic profiling in pancreatic ductal adenocarcinoma and a pathway towards therapy individualization: A scoping review.", "fdr": 3.03e-24, "p_value": 2.46e-30, "geneCount": "12", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:34298667", "description": "(2021) Molecular Pathways and Druggable Targets in Head and Neck Squamous Cell Carcinoma.", "fdr": 3.3e-24, "p_value": 5.14e-30, "geneCount": "14", "inputGenes": "KRAS,MDM2,PIK3CA,RB1,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:32286420", "description": "(2020) Co-targeting EGFR and mTOR with gefitinib and everolimus in triple-negative breast cancer cells.", "fdr": 4.03e-24, "p_value": 7.66e-30, "geneCount": "12", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,E2F1,MTOR,PTEN,CHEK2,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:31689961", "description": "(2019) The Association and Significance of p53 in Gynecologic Cancers: The Potential of Targeted Therapy.", "fdr": 4.03e-24, "p_value": 7.66e-30, "geneCount": "12", "inputGenes": "KRAS,MDM2,PIK3CA,RB1,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,AKT1"}, {"category": "PMID", "term": "PMID:30107176", "description": "(2018) Integrated Genomic Analysis of Hurthle Cell Cancer Reveals Oncogenic Drivers, Recurrent Mitochondrial Mutations, and Unique Chromosomal Landscapes.", "fdr": 4.03e-24, "p_value": 7.05e-30, "geneCount": "14", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,E2F1,MTOR,PTEN,CHEK2,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:32379297", "description": "(2020) Systems approach to rational combination therapy: PARP inhibitors.", "fdr": 9.28e-24, "p_value": 2.16e-29, "geneCount": "12", "inputGenes": "KRAS,PIK3CA,RB1,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:30007403", "description": "(2018) Therapeutic landscape in mutational triple negative breast cancer.", "fdr": 1.1e-23, "p_value": 2.77e-29, "geneCount": "12", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,ATM,E2F1,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:21881167", "description": "(2011) Cooperative effects of Akt-1 and Raf-1 on the induction of cellular senescence in doxorubicin or tamoxifen treated breast cancer cells.", "fdr": 1.1e-23, "p_value": 2.77e-29, "geneCount": "12", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,CDKN1A,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:27655662", "description": "(2016) Anti-EGFR monoclonal antibodies and EGFR tyrosine kinase inhibitors as combination therapy for triple-negative breast cancer.", "fdr": 1.93e-23, "p_value": 5.62e-29, "geneCount": "12", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,E2F1,MTOR,PTEN,CHEK2,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "WikiPathways", "term": "WP4262", "description": "Breast cancer pathway", "fdr": 2.91e-23, "p_value": 7.44e-26, "geneCount": "13", "inputGenes": "KRAS,PIK3CA,RB1,TP53,EGFR,ATM,E2F1,MTOR,PTEN,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "KEGG", "term": "hsa05215", "description": "Prostate cancer", "fdr": 3.3e-23, "p_value": 1.96e-25, "geneCount": "12", "inputGenes": "KRAS,MDM2,PIK3CA,RB1,TP53,EGFR,E2F1,MTOR,PTEN,CDKN1A,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:33809714", "description": "(2021) Signaling Pathways in Cancer: Therapeutic Targets, Combinatorial Treatments, and New Developments.", "fdr": 3.3e-23, "p_value": 1.03e-28, "geneCount": "13", "inputGenes": "MDM2,PIK3CA,RB1,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:31538426", "description": "(2019) Integrating a Next Generation Sequencing Panel into Clinical Practice in Ovarian Cancer.", "fdr": 3.32e-23, "p_value": 1.1e-28, "geneCount": "12", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:24893124", "description": "(2014) Development of synthetic lethality anticancer therapeutics.", "fdr": 3.89e-23, "p_value": 1.36e-28, "geneCount": "12", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:37021836", "description": "(2023) Molecular basis and therapeutic targets in prostate cancer: A comprehensive review.", "fdr": 4.55e-23, "p_value": 1.68e-28, "geneCount": "12", "inputGenes": "MDM2,PIK3CA,RB1,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:35158934", "description": "(2022) Targeting Oncogenic Pathways in the Era of Personalized Oncology: A Systemic Analysis Reveals Highly Mutated Signaling Pathways in Cancer Patients and Potential Therapeutic Targets.", "fdr": 8.37e-23, "p_value": 3.25e-28, "geneCount": "13", "inputGenes": "KRAS,MDM2,PIK3CA,RB1,TP53,EGFR,ATM,MTOR,PTEN,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:36124727", "description": "(2022) KRAS Mutation Variants and Co-occurring PI3K Pathway Alterations Impact Survival for Patients with Pancreatic Ductal Adenocarcinomas.", "fdr": 9.17e-23, "p_value": 3.74e-28, "geneCount": "11", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:36671795", "description": "(2023) Escape from Cellular Senescence Is Associated with Chromosomal Instability in Oral Pre-Malignancy.", "fdr": 1.22e-22, "p_value": 5.21e-28, "geneCount": "11", "inputGenes": "MDM2,PIK3CA,RB1,TP53,EGFR,E2F1,MTOR,PTEN,CDKN1A,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:25633809", "description": "(2015) Oncogenes and tumor suppressor genes in squamous cell carcinoma of the tongue in young patients.", "fdr": 1.22e-22, "p_value": 5.21e-28, "geneCount": "11", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,E2F1,MTOR,CDKN1A,BRCA1,AKT1"}, {"category": "PMID", "term": "PMID:24063014", "description": "(2013) New hypothesis on pathogenesis of ovarian cancer lead to future tailored approaches.", "fdr": 1.54e-22, "p_value": 7.19e-28, "geneCount": "11", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:32429466", "description": "(2020) Azasteroid Alkylators as Dual Inhibitors of AKT and ERK Signaling for the Treatment of Ovarian Carcinoma.", "fdr": 2.02e-22, "p_value": 9.82e-28, "geneCount": "11", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:28993799", "description": "(2017) Genetic Characterization of Brain Metastases in the Era of Targeted Therapy.", "fdr": 2.02e-22, "p_value": 9.82e-28, "geneCount": "11", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:23000897", "description": "(2012) Comprehensive molecular portraits of human breast tumours.", "fdr": 2.2e-22, "p_value": 1.16e-27, "geneCount": "12", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,PTEN,CHEK2,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:28054957", "description": "(2017) Molecular Biomarkers for Prediction of Targeted Therapy Response in Metastatic Breast Cancer: Trick or Treat?", "fdr": 3.02e-22, "p_value": 1.64e-27, "geneCount": "12", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,CDKN1A,BRCA1,AKT1"}, {"category": "PMID", "term": "PMID:30975222", "description": "(2019) Recent advances of therapeutic targets based on the molecular signature in breast cancer: genetic mutations and implications for current treatment paradigms.", "fdr": 4.84e-22, "p_value": 2.73e-27, "geneCount": "12", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:34735498", "description": "(2021) Hotspots and trends in liver kinase B1 research: A bibliometric analysis.", "fdr": 5.41e-22, "p_value": 3.15e-27, "geneCount": "11", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:28117679", "description": "(2017) The Potential of Targeting Ribosome Biogenesis in High-Grade Serous Ovarian Cancer.", "fdr": 5.41e-22, "p_value": 3.15e-27, "geneCount": "11", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:25101673", "description": "(2014) Transcription addiction: can we garner the Yin and Yang functions of E2F1 for cancer therapy?", "fdr": 5.41e-22, "p_value": 3.22e-27, "geneCount": "12", "inputGenes": "MDM2,PIK3CA,TP53,EGFR,ATM,E2F1,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "KEGG", "term": "hsa05218", "description": "Melanoma", "fdr": 5.58e-22, "p_value": 4.98e-24, "geneCount": "11", "inputGenes": "KRAS,MDM2,PIK3CA,RB1,TP53,EGFR,E2F1,PTEN,CDKN1A,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:22481935", "description": "(2012) Akt: a double-edged sword in cell proliferation and genome stability.", "fdr": 6.93e-22, "p_value": 4.44e-27, "geneCount": "12", "inputGenes": "MDM2,PIK3CA,TP53,EGFR,ATM,E2F1,MTOR,PTEN,CHEK2,CDKN1A,BRCA1,AKT1"}, {"category": "PMID", "term": "PMID:24803669", "description": "(2014) Wiring miRNAs to pathways: a topological approach to integrate miRNA and mRNA expression profiles.", "fdr": 8.18e-22, "p_value": 5.41e-27, "geneCount": "11", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,MTOR,PTEN,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:35013601", "description": "(2022) Towards targeting of shared mechanisms of cancer metastasis and therapy resistance.", "fdr": 8.28e-22, "p_value": 5.64e-27, "geneCount": "13", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:36582975", "description": "(2022) Genomic features of mediastinal germ cell tumors: a narrative review.", "fdr": 1e-21, "p_value": 7.01e-27, "geneCount": "11", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:35412613", "description": "(2022) Precision Combination Therapies Based on Recurrent Oncogenic Coalterations.", "fdr": 1.34e-21, "p_value": 9.6e-27, "geneCount": "12", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,ATM,E2F1,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:36139513", "description": "(2022) Targeting the Heterogeneous Genomic Landscape in Triple-Negative Breast Cancer through Inhibitors of the Transcriptional Machinery.", "fdr": 1.34e-21, "p_value": 9.6e-27, "geneCount": "12", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,E2F1,MTOR,PTEN,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:31888619", "description": "(2019) Identifying driver genes involving gene dysregulated expression, tissue-specific expression and gene-gene network.", "fdr": 1.37e-21, "p_value": 1.04e-26, "geneCount": "10", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:38125344", "description": "(2024) Effect of ubiquitin protease system on DNA damage response in prostate cancer (Review).", "fdr": 1.43e-21, "p_value": 1.11e-26, "geneCount": "12", "inputGenes": "MDM2,PIK3CA,RB1,TP53,EGFR,ATM,E2F1,PTEN,CHEK2,CDKN1A,BRCA1,AKT1"}, {"category": "PMID", "term": "PMID:32033398", "description": "(2020) Gene Prioritization through Consensus Strategy, Enrichment Methodologies Analysis, and Networking for Osteosarcoma Pathogenesis.", "fdr": 1.43e-21, "p_value": 1.11e-26, "geneCount": "12", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,E2F1,PTEN,CHEK2,CDKN1A,BRCA1,AKT1"}, {"category": "PMID", "term": "PMID:26981779", "description": "(2016) Genomic portfolio of Merkel cell carcinoma as determined by comprehensive genomic profiling: implications for targeted therapeutics.", "fdr": 1.43e-21, "p_value": 1.16e-26, "geneCount": "11", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:34069147", "description": "(2021) MicroRNAs as Epigenetic Determinants of Treatment Response and Potential Therapeutic Targets in Prostate Cancer.", "fdr": 1.54e-21, "p_value": 1.29e-26, "geneCount": "12", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,E2F1,MTOR,PTEN,CHEK2,BRCA1,AKT1"}, {"category": "PMID", "term": "PMID:34663841", "description": "(2021) Profile of esophageal squamous cell carcinoma mutations in Brazilian patients.", "fdr": 1.54e-21, "p_value": 1.33e-26, "geneCount": "13", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:34911439", "description": "(2021) Resistance mechanisms to inhibitors of p53-MDM2 interactions in cancer therapy: can we overcome them?", "fdr": 1.54e-21, "p_value": 1.29e-26, "geneCount": "12", "inputGenes": "MDM2,PIK3CA,TP53,ATM,E2F1,MTOR,PTEN,CHEK2,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:34201252", "description": "(2021) Comparison of Resistance Spectra after First and Second Line Osimertinib Treatment Detected by Liquid Biopsy.", "fdr": 1.65e-21, "p_value": 1.48e-26, "geneCount": "11", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:22961666", "description": "(2012) Proteomic profiling identifies dysregulated pathways in small cell lung cancer and novel therapeutic targets including PARP1.", "fdr": 1.65e-21, "p_value": 1.48e-26, "geneCount": "11", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,ATM,E2F1,MTOR,PTEN,CHEK2,BRCA1,AKT1"}, {"category": "KEGG", "term": "hsa05224", "description": "Breast cancer", "fdr": 1.72e-21, "p_value": 2.05e-23, "geneCount": "12", "inputGenes": "KRAS,PIK3CA,RB1,TP53,EGFR,E2F1,MTOR,PTEN,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:37509254", "description": "(2023) Landscape of Genetic Mutations in Appendiceal Cancers.", "fdr": 1.81e-21, "p_value": 1.69e-26, "geneCount": "14", "inputGenes": "KRAS,MDM2,PIK3CA,RB1,TP53,EGFR,ATM,E2F1,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:34680266", "description": "(2021) Pancreatic Neuroendocrine Tumors: Molecular Mechanisms and Therapeutic Targets.", "fdr": 1.83e-21, "p_value": 1.75e-26, "geneCount": "13", "inputGenes": "KRAS,MDM2,PIK3CA,RB1,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:36634615", "description": "(2023) Genomic Characteristics and the Potential Clinical Implications in Oligometastatic Non-Small Cell Lung Cancer.", "fdr": 1.93e-21, "p_value": 1.87e-26, "geneCount": "11", "inputGenes": "KRAS,PIK3CA,RB1,TP53,EGFR,ATM,MTOR,PTEN,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:34992691", "description": "(2022) Effects of trans-(+-)-kusunokinin on chemosensitive and chemoresistant ovarian cancer cells.", "fdr": 2.38e-21, "p_value": 2.36e-26, "geneCount": "11", "inputGenes": "KRAS,TP53,EGFR,ATM,E2F1,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:34449929", "description": "(2021) Molecular profiling and identification of prognostic factors in Chinese patients with small bowel adenocarcinoma.", "fdr": 2.38e-21, "p_value": 2.36e-26, "geneCount": "11", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:33015532", "description": "(2020) Unique Genomic Landscape of High-Grade Neuroendocrine Cervical Carcinoma: Implications for Rethinking Current Treatment Paradigms.", "fdr": 2.38e-21, "p_value": 2.46e-26, "geneCount": "10", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:31164161", "description": "(2019) Mutational landscape of gastric cancer and clinical application of genomic profiling based on target next-generation sequencing.", "fdr": 2.38e-21, "p_value": 2.36e-26, "geneCount": "11", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:23319768", "description": "(2013) The genomic landscape of breast cancer as a therapeutic roadmap.", "fdr": 2.38e-21, "p_value": 2.36e-26, "geneCount": "11", "inputGenes": "MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:33568653", "description": "(2021) A pediatric brain tumor atlas of genes deregulated by somatic genomic rearrangement.", "fdr": 2.73e-21, "p_value": 2.97e-26, "geneCount": "13", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:34204886", "description": "(2021) Targeted Treatment of Head and Neck (Pre)Cancer: Preclinical Target Identification and Development of Novel Therapeutic Applications.", "fdr": 2.73e-21, "p_value": 2.97e-26, "geneCount": "11", "inputGenes": "MDM2,PIK3CA,TP53,ATM,MTOR,PTEN,CHEK2,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:25557041", "description": "(2015) Therapeutic targeting of tumor suppressor genes.", "fdr": 2.73e-21, "p_value": 3e-26, "geneCount": "12", "inputGenes": "MDM2,PIK3CA,RB1,TP53,EGFR,ATM,MTOR,PTEN,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:36900212", "description": "(2023) Genomics-Driven Precision Medicine in Pediatric Solid Tumors.", "fdr": 3.21e-21, "p_value": 3.71e-26, "geneCount": "11", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:35477555", "description": "(2022) PTEN mutant non-small cell lung cancer require ATM to suppress pro-apoptotic signalling and evade radiotherapy.", "fdr": 3.21e-21, "p_value": 3.71e-26, "geneCount": "11", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:28187282", "description": "(2017) Implementing Genome-Driven Oncology.", "fdr": 3.21e-21, "p_value": 3.71e-26, "geneCount": "11", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:29285234", "description": "(2017) Targeted next generation sequencing in Chinese colorectal cancer patients guided anti-EGFR treatment and facilitated precision cancer medicine.", "fdr": 3.21e-21, "p_value": 3.68e-26, "geneCount": "10", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:26784176", "description": "(2016) Cellular Pathways in Response to Ionizing Radiation and Their Targetability for Tumor Radiosensitization.", "fdr": 3.21e-21, "p_value": 3.92e-26, "geneCount": "12", "inputGenes": "KRAS,MDM2,PIK3CA,RB1,TP53,EGFR,ATM,MTOR,CHEK2,CDKN1A,BRCA1,AKT1"}, {"category": "PMID", "term": "PMID:25878335", "description": "(2015) An Integrated Molecular Analysis of Lung Adenocarcinomas Identifies Potential Therapeutic Targets among TTF1-Negative Tumors, Including DNA Repair Proteins and Nrf2.", "fdr": 3.21e-21, "p_value": 3.71e-26, "geneCount": "11", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,ATM,E2F1,MTOR,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:19707334", "description": "(2007) The molecular genetics of breast cancer and targeted therapy.", "fdr": 3.21e-21, "p_value": 3.71e-26, "geneCount": "11", "inputGenes": "KRAS,MDM2,TP53,EGFR,ATM,E2F1,MTOR,PTEN,CHEK2,BRCA1,AKT1"}, {"category": "PMID", "term": "PMID:24416617", "description": "(2013) Melanoma: from melanocyte to genetic alterations and clinical options.", "fdr": 3.26e-21, "p_value": 4.18e-26, "geneCount": "13", "inputGenes": "MDM2,PIK3CA,RB1,TP53,ATM,E2F1,MTOR,PTEN,CHEK2,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:24212955", "description": "(2011) Aberrant signaling pathways in glioma.", "fdr": 3.91e-21, "p_value": 5.09e-26, "geneCount": "12", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,CDKN1A,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:33995588", "description": "(2021) Prolonged response to treatment based on cell-free DNA analysis and molecular profiling in three patients with metastatic cancer: a case series.", "fdr": 4.33e-21, "p_value": 5.72e-26, "geneCount": "11", "inputGenes": "KRAS,PIK3CA,RB1,TP53,EGFR,ATM,MTOR,PTEN,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:26134262", "description": "(2015) Predictive biomarkers in precision medicine and drug development against lung cancer.", "fdr": 4.33e-21, "p_value": 5.79e-26, "geneCount": "12", "inputGenes": "KRAS,MDM2,PIK3CA,RB1,TP53,EGFR,ATM,MTOR,PTEN,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:26316937", "description": "(2012) Molecular Markers with Predictive and Prognostic Relevance in Lung Cancer.", "fdr": 4.33e-21, "p_value": 5.72e-26, "geneCount": "11", "inputGenes": "KRAS,MDM2,PIK3CA,RB1,TP53,EGFR,MTOR,PTEN,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:31178825", "description": "(2019) Endocrine Resistance in Hormone Receptor Positive Breast Cancer-From Mechanism to Therapy.", "fdr": 4.58e-21, "p_value": 6.33e-26, "geneCount": "13", "inputGenes": "KRAS,MDM2,PIK3CA,RB1,TP53,EGFR,E2F1,MTOR,PTEN,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:37072390", "description": "(2023) Bladder cancer organoids as a functional system to model different disease stages and therapy response.", "fdr": 5.04e-21, "p_value": 7.06e-26, "geneCount": "11", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CDKN1A,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:36570364", "description": "(2022) Circulating tumor cells and cell-free tumor DNA analyses in urothelial cancer using the LiquidBiopsy platform.", "fdr": 5.04e-21, "p_value": 7.06e-26, "geneCount": "11", "inputGenes": "MDM2,PIK3CA,RB1,TP53,EGFR,ATM,MTOR,PTEN,BRCA1,BRAF,AKT1"}, {"category": "KEGG", "term": "hsa01522", "description": "Endocrine resistance", "fdr": 5.14e-21, "p_value": 7.65e-23, "geneCount": "11", "inputGenes": "KRAS,MDM2,PIK3CA,RB1,TP53,EGFR,E2F1,MTOR,CDKN1A,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:25535693", "description": "(2015) Molecularly targeted therapies in non-small-cell lung cancer annual update 2014.", "fdr": 5.19e-21, "p_value": 7.47e-26, "geneCount": "12", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:33314633", "description": "(2021) Predictive Biomarkers for Immune Checkpoint Inhibitors in Metastatic Breast Cancer.", "fdr": 5.42e-21, "p_value": 7.91e-26, "geneCount": "10", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,MTOR,PTEN,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:33507915", "description": "(2021) Personalized logical models to investigate cancer response to BRAF treatments in melanomas and colorectal cancers.", "fdr": 5.42e-21, "p_value": 7.91e-26, "geneCount": "10", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CDKN1A,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:23124507", "description": "(2013) Cancer cells preferentially lose small chromosomes.", "fdr": 5.42e-21, "p_value": 7.91e-26, "geneCount": "10", "inputGenes": "KRAS,MDM2,RB1,TP53,EGFR,ATM,E2F1,PTEN,BRCA1,BRAF"}, {"category": "PMID", "term": "PMID:33575207", "description": "(2020) The Era of Radiogenomics in Precision Medicine: An Emerging Approach to Support Diagnosis, Treatment Decisions, and Prognostication in Oncology.", "fdr": 5.72e-21, "p_value": 8.67e-26, "geneCount": "11", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,ATM,E2F1,MTOR,PTEN,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:30258276", "description": "(2018) Genetic Alterations of Periampullary and Pancreatic Ductal Adenocarcinoma: An Overview.", "fdr": 6.24e-21, "p_value": 9.58e-26, "geneCount": "12", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,PTEN,CHEK2,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:37509437", "description": "(2023) Aberrant AHRR, ADAMTS2 and FAM184 DNA Methylation: Candidate Biomarkers in the Oral Rinse of Heavy Smokers.", "fdr": 6.58e-21, "p_value": 1.02e-25, "geneCount": "13", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,E2F1,PTEN,CHEK2,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:29578115", "description": "(2018) Utility of cell-free nucleic acid and circulating tumor cell analyses in prostate cancer.", "fdr": 7.2e-21, "p_value": 1.13e-25, "geneCount": "10", "inputGenes": "PIK3CA,RB1,TP53,EGFR,ATM,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:24447333", "description": "(2014) Kinome and mRNA expression profiling of high-grade osteosarcoma cell lines implies Akt signaling as possible target for therapy.", "fdr": 7.2e-21, "p_value": 1.13e-25, "geneCount": "10", "inputGenes": "KRAS,PIK3CA,TP53,ATM,E2F1,MTOR,PTEN,CDKN1A,BRCA1,AKT1"}, {"category": "WikiPathways", "term": "WP1971", "description": "Integrated cancer pathway", "fdr": 7.6e-21, "p_value": 2.92e-23, "geneCount": "10", "inputGenes": "MDM2,RB1,TP53,ATM,E2F1,PTEN,CHEK2,CDKN1A,BRCA1,AKT1"}, {"category": "PMID", "term": "PMID:31548566", "description": "(2019) Mutation profiling of cancer drivers in Brazilian colorectal cancer.", "fdr": 8.02e-21, "p_value": 1.29e-25, "geneCount": "11", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:28256603", "description": "(2017) Exome Sequencing Identifies Potentially Druggable Mutations in Nasopharyngeal Carcinoma.", "fdr": 8.02e-21, "p_value": 1.29e-25, "geneCount": "11", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:27871285", "description": "(2016) Next-generation sequencing in thyroid cancer.", "fdr": 8.02e-21, "p_value": 1.29e-25, "geneCount": "11", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:28431273", "description": "(2017) Chromosomal Instability in Gastric Cancer Biology.", "fdr": 9.28e-21, "p_value": 1.55e-25, "geneCount": "12", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,CHEK2,CDKN1A,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:36826704", "description": "(2023) Integrating Functional Imaging and Molecular Profiling for Optimal Treatment Selection in Neuroendocrine Neoplasms (NEN).", "fdr": 9.31e-21, "p_value": 1.57e-25, "geneCount": "11", "inputGenes": "KRAS,PIK3CA,RB1,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:35323355", "description": "(2022) Clinical Impact of High Throughput Sequencing on Liquid Biopsy in Advanced Solid Cancer.", "fdr": 9.31e-21, "p_value": 1.61e-25, "geneCount": "10", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF"}, {"category": "PMID", "term": "PMID:36056635", "description": "(2022) Interaction between HER2 and ATM predicts poor survival in bladder cancer patients.", "fdr": 9.31e-21, "p_value": 1.61e-25, "geneCount": "10", "inputGenes": "KRAS,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,AKT1"}, {"category": "PMID", "term": "PMID:33669867", "description": "(2021) Phosphoinositide 3-Kinase (PI3K) Reactive Oxygen Species (ROS)-Activated Prodrug in Combination with Anthracycline Impairs PI3K Signaling, Increases DNA Damage Response and Reduces Breast Cancer Cell Growth.", "fdr": 9.31e-21, "p_value": 1.61e-25, "geneCount": "10", "inputGenes": "MDM2,PIK3CA,TP53,EGFR,ATM,MTOR,PTEN,CHEK2,BRCA1,AKT1"}, {"category": "PMID", "term": "PMID:32366847", "description": "(2020) Genomic landscape of platinum resistant and sensitive testicular cancers.", "fdr": 9.31e-21, "p_value": 1.57e-25, "geneCount": "11", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,ATM,MTOR,PTEN,CHEK2,BRCA1,BRAF,AKT1"}, {"category": "PMID", "term": "PMID:37870965", "description": "(2023) Genomic Tumor Correlates of Clinical Outcomes Following Organ-Sparing Chemoradiation Therapy for Bladder Cancer.", "fdr": 1.07e-20, "p_value": 1.91e-25, "geneCount": "11", "inputGenes": "KRAS,MDM2,PIK3CA,TP53,EGFR,ATM,PTEN,CDKN1A,BRCA1,BRAF,AKT1"}], "categories": ["KEGG", "PMID", "WikiPathways"]};
+
+  // Theme Management
+  const themeToggle = document.getElementById('themeToggle');
+  const sunIcon = document.getElementById('sunIcon');
+  const moonIcon = document.getElementById('moonIcon');
+
+  function initTheme() {
+    const savedTheme = localStorage.getItem('string_theme') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    applyTheme(savedTheme);
+  }
+
+  function applyTheme(theme) {
+    if (theme === 'dark') {
+      document.documentElement.setAttribute('data-theme', 'dark');
+      sunIcon.style.display = 'block';
+      moonIcon.style.display = 'none';
+    } else {
+      document.documentElement.removeAttribute('data-theme');
+      sunIcon.style.display = 'none';
+      moonIcon.style.display = 'block';
+    }
+    localStorage.setItem('string_theme', theme);
+  }
+
+  themeToggle.addEventListener('click', () => {
+    const currentTheme = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+    applyTheme(currentTheme === 'dark' ? 'light' : 'dark');
+  });
+
+  initTheme();
+
+  // Render Seed Protein Chips
+  const proteinChipsContainer = document.getElementById('proteinChips');
+  appData.proteins.forEach(p => {
+    const chip = document.createElement('button');
+    chip.className = 'protein-chip';
+    chip.textContent = p.preferredName;
+    chip.title = p.annotation || p.stringId;
+    chip.addEventListener('click', () => showProteinModal(p));
+    proteinChipsContainer.appendChild(chip);
+  });
+
+  // Render Categories Dropdown
+  const catFilter = document.getElementById('categoryFilter');
+  appData.categories.forEach(cat => {
+    const opt = document.createElement('option');
+    opt.value = cat;
+    opt.textContent = cat;
+    catFilter.appendChild(opt);
+  });
+
+  // Render Enrichment Table
+  const tbody = document.getElementById('enrichmentTbody');
+  const searchInput = document.getElementById('tableSearch');
+  const countLabel = document.getElementById('enrichmentCount');
+  let currentFilteredTerms = [];
+
+  function renderTable() {
+    const query = searchInput.value.toLowerCase().trim();
+    const selectedCat = catFilter.value;
+
+    currentFilteredTerms = appData.enrichment.filter(item => {
+      const matchCat = (selectedCat === 'ALL' || item.category === selectedCat);
+      const matchQuery = (!query || 
+        item.description.toLowerCase().includes(query) || 
+        item.term.toLowerCase().includes(query) ||
+        item.inputGenes.toLowerCase().includes(query)
+      );
+      return matchCat && matchQuery;
+    });
+
+    countLabel.textContent = `${currentFilteredTerms.length} Terms`;
+    tbody.innerHTML = '';
+
+    if (currentFilteredTerms.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--text-muted);padding:2rem;">No matching enrichment terms found.</td></tr>';
+      return;
+    }
+
+    currentFilteredTerms.slice(0, 100).forEach(item => {
+      const tr = document.createElement('tr');
+      const fdrVal = item.fdr;
+      const fdrStr = fdrVal < 0.001 ? fdrVal.toExponential(2) : fdrVal.toFixed(4);
+      const logP = Math.min(Math.max(-Math.log10(fdrVal || 1e-30), 1), 30);
+      const barWidth = Math.min((logP / 30) * 100, 100);
+
+      tr.innerHTML = `
+        <td><span class="category-pill">${escapeHtml(item.category)}</span></td>
+        <td>
+          <strong>${escapeHtml(item.description)}</strong><br>
+          <small style="color:var(--text-muted);">${escapeHtml(item.term)}</small>
+        </td>
+        <td>
+          <div class="fdr-bar-container">
+            <span style="font-family:monospace;min-width:55px;">${fdrStr}</span>
+            <div class="fdr-bar" style="width:${barWidth}px;" title="-log10(FDR): ${logP.toFixed(1)}"></div>
+          </div>
+        </td>
+        <td style="font-size:0.8rem;color:var(--text-secondary);max-width:180px;word-break:break-word;">
+          ${escapeHtml(item.inputGenes)}
+        </td>
+      `;
+      tbody.appendChild(tr);
+    });
+  }
+
+  searchInput.addEventListener('input', renderTable);
+  catFilter.addEventListener('change', renderTable);
+  renderTable();
+
+  // Export CSV
+  document.getElementById('btnExportCSV').addEventListener('click', () => {
+    if (!currentFilteredTerms.length) return;
+    let csv = 'Category,Term,Description,FDR,P_Value,Genes\n';
+    currentFilteredTerms.forEach(r => {
+      csv += `"${r.category}","${r.term}","${r.description.replace(/"/g, '""')}",${r.fdr},${r.p_value},"${r.inputGenes}"\n`;
+    });
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.setAttribute('download', 'functional_enrichment.csv');
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  });
+
+  // Modal Dialog
+  const modal = document.getElementById('proteinModal');
+  const modalTitle = document.getElementById('modalTitle');
+  const modalBody = document.getElementById('modalBody');
+  const closeModal = document.getElementById('closeModal');
+
+  function showProteinModal(protein) {
+    modalTitle.textContent = `${protein.preferredName} (${protein.taxonName || 'Taxon ' + protein.ncbiTaxonId})`;
+    modalBody.innerHTML = `
+      <p><strong>STRING ID:</strong> <code>${escapeHtml(protein.stringId)}</code></p>
+      <p><strong>Query Symbol:</strong> ${escapeHtml(protein.queryItem)}</p>
+      <div style="margin-top:0.75rem;">
+        <strong>Functional Description:</strong>
+        <p style="margin-top:0.25rem;color:var(--text-secondary);font-size:0.9rem;line-height:1.6;">
+          ${escapeHtml(protein.annotation || 'No detailed annotation provided.')}
+        </p>
+      </div>
+    `;
+    modal.classList.add('active');
+  }
+
+  closeModal.addEventListener('click', () => modal.classList.remove('active'));
+  modal.addEventListener('click', (e) => {
+    if (e.target === modal) modal.classList.remove('active');
+  });
+
+  function escapeHtml(str) {
+    if (!str) return '';
+    return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  // ------------------------------------------------------------------
+  // Interactive Physics-Based Network Graph
+  // ------------------------------------------------------------------
+  const canvas = document.getElementById('networkCanvas');
+  const ctx = canvas.getContext('2d');
+  const scoreSlider = document.getElementById('scoreSlider');
+  const scoreVal = document.getElementById('scoreVal');
+  const edgeCounter = document.getElementById('edgeCounter');
+  const btnResetView = document.getElementById('btnResetView');
+
+  let nodes = [];
+  let links = [];
+  let transform = { x: 0, y: 0, scale: 1 };
+  let draggedNode = null;
+  let isPanning = false;
+  let startPan = { x: 0, y: 0 };
+
+  function resizeGraphView() {
+    const rect = canvas.parentElement.getBoundingClientRect();
+    canvas.width = rect.width;
+    canvas.height = rect.height;
+    if (nodes.length === 0) initGraph();
+  }
+
+  window.addEventListener('resize', resizeGraphView);
+
+  function initGraph() {
+    const w = canvas.width || 700;
+    const h = canvas.height || 520;
+    transform = { x: w / 2, y: h / 2, scale: 0.85 };
+
+    const nodeMap = new Map();
+    const count = appData.proteins.length || 1;
+    const initialRadius = Math.min(w, h) * 0.38;
+
+    appData.proteins.forEach((p, idx) => {
+      const angle = (idx / count) * 2 * Math.PI;
+      const node = {
+        id: p.preferredName,
+        data: p,
+        x: Math.cos(angle) * initialRadius + (Math.random() - 0.5) * 30,
+        y: Math.sin(angle) * initialRadius + (Math.random() - 0.5) * 30,
+        vx: 0,
+        vy: 0,
+        radius: 22,
+      };
+      nodes.push(node);
+      nodeMap.set(p.preferredName, node);
+    });
+
+    updateLinks();
+  }
+
+  function updateLinks() {
+    const minScore = parseFloat(scoreSlider.value) / 1000.0;
+    scoreVal.textContent = minScore.toFixed(3);
+
+    const nodeMap = new Map(nodes.map(n => [n.id, n]));
+    links = [];
+    appData.edges.forEach(e => {
+      if (e.score >= minScore) {
+        const source = nodeMap.get(e.source);
+        const target = nodeMap.get(e.target);
+        if (source && target) {
+          links.push({ source, target, score: e.score });
+        }
+      }
+    });
+    edgeCounter.textContent = `${links.length} Edges Displayed`;
+  }
+
+  scoreSlider.addEventListener('input', updateLinks);
+  btnResetView.addEventListener('click', () => {
+    transform = { x: canvas.width / 2, y: canvas.height / 2, scale: 0.85 };
+  });
+
+  // Enhanced Physics Simulation with Anti-Overlap and Open Layout
+  function simulate() {
+    const damping = 0.88;
+    const repulsion = 14000;
+    const springLength = 175;
+    const springK = 0.012;
+    const minDistance = 50; // Hard minimum separation between node centers
+
+    // Global Coulomb Repulsion
+    for (let i = 0; i < nodes.length; i++) {
+      for (let j = i + 1; j < nodes.length; j++) {
+        const dx = nodes[j].x - nodes[i].x;
+        const dy = nodes[j].y - nodes[i].y;
+        const distSq = dx * dx + dy * dy;
+        const dist = Math.sqrt(distSq) || 1;
+
+        // Hard collision resolution
+        if (dist < minDistance) {
+          const overlap = (minDistance - dist) * 0.5;
+          const nx = (dx / dist) * overlap;
+          const ny = (dy / dist) * overlap;
+          nodes[i].x -= nx;
+          nodes[i].y -= ny;
+          nodes[j].x += nx;
+          nodes[j].y += ny;
+        }
+
+        // Smooth distance repulsion
+        const force = repulsion / Math.max(distSq, 400);
+        const fx = (dx / dist) * force;
+        const fy = (dy / dist) * force;
+        nodes[i].vx -= fx;
+        nodes[i].vy -= fy;
+        nodes[j].vx += fx;
+        nodes[j].vy += fy;
+      }
+    }
+
+    // Spring Attraction along Edges
+    links.forEach(link => {
+      const dx = link.target.x - link.source.x;
+      const dy = link.target.y - link.source.y;
+      const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+      const force = (dist - springLength) * springK * link.score;
+      const fx = (dx / dist) * force;
+      const fy = (dy / dist) * force;
+      link.source.vx += fx;
+      link.source.vy += fy;
+      link.target.vx -= fx;
+      link.target.vy -= fy;
+    });
+
+    // Gentle Center Gravity and Velocity Integration
+    nodes.forEach(n => {
+      n.vx -= n.x * 0.0012;
+      n.vy -= n.y * 0.0012;
+      if (n !== draggedNode) {
+        n.x += n.vx;
+        n.y += n.vy;
+      }
+      n.vx *= damping;
+      n.vy *= damping;
+    });
+  }
+
+  // Graph Render Loop
+  function draw() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    ctx.save();
+    ctx.translate(transform.x, transform.y);
+    ctx.scale(transform.scale, transform.scale);
+
+    const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+    const edgeColor = isDark ? 'rgba(148, 163, 184, 0.35)' : 'rgba(100, 116, 139, 0.35)';
+    const nodeFill = isDark ? '#3b82f6' : '#2563eb';
+    const nodeStroke = isDark ? '#93c5fd' : '#1d4ed8';
+    const textColor = isDark ? '#f9fafb' : '#0f172a';
+
+    // Draw links
+    links.forEach(link => {
+      ctx.beginPath();
+      ctx.moveTo(link.source.x, link.source.y);
+      ctx.lineTo(link.target.x, link.target.y);
+      ctx.strokeStyle = edgeColor;
+      ctx.lineWidth = Math.max(1, (link.score - 0.3) * 3);
+      ctx.stroke();
+    });
+
+    // Draw nodes
+    nodes.forEach(n => {
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, n.radius, 0, Math.PI * 2);
+      ctx.fillStyle = nodeFill;
+      ctx.fill();
+      ctx.strokeStyle = (n === draggedNode) ? '#f59e0b' : nodeStroke;
+      ctx.lineWidth = (n === draggedNode) ? 3 : 2;
+      ctx.stroke();
+
+      // Centered Label inside Node
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '700 10.5px -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(n.id, n.x, n.y);
+    });
+
+    ctx.restore();
+
+    simulate();
+    requestAnimationFrame(draw);
+  }
+
+  // Mouse / Drag Interactions
+  function getMousePos(e) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: (e.clientX - rect.left - transform.x) / transform.scale,
+      y: (e.clientY - rect.top - transform.y) / transform.scale,
+      screenX: e.clientX - rect.left,
+      screenY: e.clientY - rect.top,
+    };
+  }
+
+  canvas.addEventListener('mousedown', (e) => {
+    const pos = getMousePos(e);
+    draggedNode = nodes.find(n => {
+      const dx = n.x - pos.x;
+      const dy = n.y - pos.y;
+      return Math.sqrt(dx * dx + dy * dy) <= n.radius;
+    });
+
+    if (!draggedNode) {
+      isPanning = true;
+      startPan = { x: pos.screenX - transform.x, y: pos.screenY - transform.y };
+    }
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    if (draggedNode) {
+      const pos = getMousePos(e);
+      draggedNode.x = pos.x;
+      draggedNode.y = pos.y;
+      draggedNode.vx = 0;
+      draggedNode.vy = 0;
+    } else if (isPanning) {
+      const rect = canvas.getBoundingClientRect();
+      transform.x = (e.clientX - rect.left) - startPan.x;
+      transform.y = (e.clientY - rect.top) - startPan.y;
+    }
+  });
+
+  window.addEventListener('mouseup', () => {
+    draggedNode = null;
+    isPanning = false;
+  });
+
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const zoomFactor = e.deltaY < 0 ? 1.1 : 0.9;
+    transform.scale = Math.min(Math.max(transform.scale * zoomFactor, 0.3), 3.0);
+  }, { passive: false });
+
+  canvas.addEventListener('click', (e) => {
+    const pos = getMousePos(e);
+    const clicked = nodes.find(n => {
+      const dx = n.x - pos.x;
+      const dy = n.y - pos.y;
+      return Math.sqrt(dx * dx + dy * dy) <= n.radius;
+    });
+    if (clicked && clicked.data) {
+      showProteinModal(clicked.data);
+    }
+  });
+
+  // Start Application
+  resizeGraphView();
+  draw();
+</script>
+</body>
+</html>

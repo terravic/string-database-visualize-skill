@@ -1,0 +1,5 @@
+STRING Database Terms of Access
+URL: https://string-db.org/cgi/access
+Notice: Academic and non-profit usage of STRING is freely permitted under CC-BY 4.0.
+Commercial users require a license.
+License verified at: 2026-09-14T18:53:41.277804+00:00
