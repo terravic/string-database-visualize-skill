@@ -2,203 +2,171 @@
 
 Generates standalone, responsive HTML/JS/CSS dashboards with:
 - Zero external library/CDN dependencies: runs 100% reliably in sandboxes, iframes, and offline environments.
-- Native HTML5 3D Canvas Macromolecular Viewer: real-time 3D ribbon, spline backbone, ball & stick, and spacefill with mouse drag rotation, zoom, auto-spin, and AlphaFold pLDDT confidence coloring.
-- Interactive Linear Domain Architecture Map: sequence length, Pfam/UniProt functional domains, and 3D domain cross-highlighting.
-- Interactive Physics-based Network Graph: drag, pan, zoom, layout selector (Physics, Concentric, Circular), Ego-network focus, and live confidence score slider.
-- STRING Multi-Channel Evidence Inspector: Experimental, Curated DB, Text Mining, and Co-expression subscores with a native polar radar chart.
+- Native HTML5 3D Canvas Macromolecular Viewer: real-time 3D ribbon, spline backbone, ball & stick, and
+  spacefill rendering of *real* AlphaFold or RCSB PDB coordinates, with mouse drag rotation, zoom, auto-spin,
+  and pLDDT confidence coloring for AlphaFold models. Proteins whose structure cannot be resolved show an
+  explicit empty state - coordinates and confidence values are never synthesized.
+- Interactive Linear Domain Architecture Map built from UniProt feature annotations resolved at build time.
+- Interactive Physics-based Network Graph: drag, pan, zoom, layout selector (Physics, Concentric, Circular),
+  Ego-network focus, and live confidence score slider.
+- STRING Multi-Channel Evidence Inspector: Experimental, Curated DB, Text Mining, and Co-expression subscores
+  with a native polar radar chart.
 - Bidirectional Cross-Highlighting: Hovering pathways highlights network nodes; clicking nodes filters enrichment terms.
 - Dual Enrichment Views: Searchable, sortable table and Significance Bubble / Dot Plot.
 - Light / Dark Theme toggle with SVG icons.
 - CSV export for functional enrichment and interaction tables.
+
+Every value rendered by the dashboard originates either from the STRING CLI output files supplied by the
+caller or from a live lookup against UniProt / AlphaFold / RCSB. There is no built-in gene table and no
+placeholder content.
 """
 
 import csv
 import html
 import json
+import logging
 import os
+import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
-# Built-in high-confidence annotations and domain maps for common cancer and signaling genes
-COMMON_PROTEIN_ANNOTATIONS = {
-    'TP53': {
-        'uniprot': 'P04637',
-        'pdb': '1TUP',
-        'domains': 'Transactivation (1-42), DNA-binding (102-292), Tetramerization (325-356)',
-        'length': 393,
-        'domain_list': [
-            {'name': 'TAD (Transactivation)', 'start': 1, 'end': 42, 'color': '#3b82f6'},
-            {'name': 'Proline-rich', 'start': 63, 'end': 97, 'color': '#8b5cf6'},
-            {'name': 'DNA-binding domain', 'start': 102, 'end': 292, 'color': '#10b981'},
-            {'name': 'Tetramerization', 'start': 325, 'end': 356, 'color': '#f59e0b'},
-            {'name': 'C-terminal regulatory', 'start': 363, 'end': 393, 'color': '#ef4444'},
+LOGGER = logging.getLogger("dashboard_builder")
+
+UNIPROT_SEARCH_URL = "https://rest.uniprot.org/uniprotkb/search"
+UNIPROT_FIELDS = "accession,length,ft_domain,ft_region,ft_dna_bind,ft_zn_fing,xref_pdb"
+ALPHAFOLD_API_URL = "https://alphafold.ebi.ac.uk/api/prediction/{accession}"
+RCSB_DOWNLOAD_URL = "https://files.rcsb.org/download/{pdb_id}.pdb"
+USER_AGENT = "science-skills-string-dashboard/1.0"
+
+DEFAULT_TIMEOUT = 10.0
+MAX_DOMAINS_PER_PROTEIN = 8
+
+# Deterministic palette applied to whatever domains UniProt reports.
+DOMAIN_PALETTE = [
+    "#3b82f6", "#10b981", "#f59e0b", "#8b5cf6",
+    "#ef4444", "#14b8a6", "#ec4899", "#6366f1",
+]
+
+# UniProt "Region" descriptions that carry no architectural meaning for the domain track.
+_NOISY_REGION_PREFIXES = ("Interaction with", "Disordered", "Necessary for", "Required for", "Sufficient for")
+
+
+def _http_get(url: str, timeout: float) -> Optional[bytes]:
+    """Perform a GET request, returning ``None`` (and logging) on any failure."""
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.read()
+    except urllib.error.HTTPError as exc:
+        LOGGER.debug("HTTP %s from %s", exc.code, url)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        LOGGER.debug("Network failure for %s: %s", url, exc)
+    return None
+
+
+def _http_get_json(url: str, timeout: float) -> Optional[Any]:
+    """GET a URL and decode the JSON body, returning ``None`` on any failure."""
+    payload = _http_get(url, timeout)
+    if payload is None:
+        return None
+    try:
+        return json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        LOGGER.debug("Malformed JSON from %s: %s", url, exc)
+        return None
+
+
+def _uniprot_query(preferred_name: str, string_id: str, taxon_id: str) -> str:
+    """Build a UniProt query preferring the exact STRING cross-reference."""
+    clauses = []
+    if string_id and "." in string_id:
+        clauses.append(f"(xref:string-{string_id})")
+    if preferred_name:
+        gene_clause = f"(gene:{preferred_name} AND reviewed:true"
+        gene_clause += f" AND organism_id:{taxon_id})" if taxon_id else ")"
+        clauses.append(gene_clause)
+    return " OR ".join(clauses)
+
+
+def _extract_domains(entry: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Convert UniProt feature records into domain-track segments."""
+    features = entry.get("features") or []
+    typed: List[Dict[str, Any]] = []
+    for feature in features:
+        ftype = feature.get("type", "")
+        description = (feature.get("description") or ftype or "").strip()
+        location = feature.get("location") or {}
+        start = (location.get("start") or {}).get("value")
+        end = (location.get("end") or {}).get("value")
+        if not isinstance(start, int) or not isinstance(end, int) or end < start:
+            continue
+        typed.append({"type": ftype, "name": description or ftype, "start": start, "end": end})
+
+    preferred = [f for f in typed if f["type"] in ("Domain", "DNA binding", "Zinc finger")]
+    if not preferred:
+        preferred = [
+            f
+            for f in typed
+            if f["type"] == "Region" and not f["name"].startswith(_NOISY_REGION_PREFIXES)
         ]
-    },
-    'MDM2': {
-        'uniprot': 'Q00987',
-        'pdb': '1YCR',
-        'domains': 'SWIB/MDM2 p53-binding (25-109), Zinc finger (300-330), RING-finger (438-478)',
-        'length': 491,
-        'domain_list': [
-            {'name': 'p53-binding domain', 'start': 25, 'end': 109, 'color': '#3b82f6'},
-            {'name': 'Nuclear localization', 'start': 179, 'end': 186, 'color': '#8b5cf6'},
-            {'name': 'Zinc finger', 'start': 300, 'end': 330, 'color': '#10b981'},
-            {'name': 'RING-finger E3 ligase', 'start': 438, 'end': 478, 'color': '#ef4444'},
-        ]
-    },
-    'CDKN1A': {
-        'uniprot': 'P38936',
-        'pdb': '1AXC',
-        'domains': 'CDI/p21 family CDK inhibitor (15-71), PCNA-binding (140-163)',
-        'length': 164,
-        'domain_list': [
-            {'name': 'Cyclin-CDK inhibitor', 'start': 15, 'end': 71, 'color': '#3b82f6'},
-            {'name': 'PCNA-binding domain', 'start': 140, 'end': 163, 'color': '#10b981'},
-        ]
-    },
-    'RB1': {
-        'uniprot': 'P06400',
-        'pdb': '1AD6',
-        'domains': 'Rb N-terminal (54-200), Pocket Domain A (394-570), Pocket Domain B (645-772)',
-        'length': 928,
-        'domain_list': [
-            {'name': 'Rb N-terminal', 'start': 54, 'end': 200, 'color': '#3b82f6'},
-            {'name': 'Pocket Domain A', 'start': 394, 'end': 570, 'color': '#10b981'},
-            {'name': 'Pocket Domain B', 'start': 645, 'end': 772, 'color': '#f59e0b'},
-            {'name': 'C-terminal tail', 'start': 773, 'end': 928, 'color': '#ef4444'},
-        ]
-    },
-    'E2F1': {
-        'uniprot': 'Q01094',
-        'pdb': '1CF7',
-        'domains': 'Cyclin A-binding (67-108), DNA-binding (126-200), Dimerization (203-284)',
-        'length': 437,
-        'domain_list': [
-            {'name': 'Cyclin A-binding', 'start': 67, 'end': 108, 'color': '#8b5cf6'},
-            {'name': 'DNA-binding domain', 'start': 126, 'end': 200, 'color': '#3b82f6'},
-            {'name': 'Dimerization DP1', 'start': 203, 'end': 284, 'color': '#10b981'},
-            {'name': 'Transactivation / Rb-binding', 'start': 409, 'end': 437, 'color': '#ef4444'},
-        ]
-    },
-    'ATM': {
-        'uniprot': 'Q13315',
-        'pdb': '5NP0',
-        'domains': 'HEAT repeats (1-2000), FAT domain (2000-2480), PI3K-kinase catalytic (2712-2962)',
-        'length': 3056,
-        'domain_list': [
-            {'name': 'HEAT repeats', 'start': 1, 'end': 1960, 'color': '#3b82f6'},
-            {'name': 'FAT domain', 'start': 1961, 'end': 2560, 'color': '#10b981'},
-            {'name': 'PI3K/PI4K catalytic', 'start': 2712, 'end': 2962, 'color': '#ef4444'},
-            {'name': 'FATC domain', 'start': 3024, 'end': 3056, 'color': '#f59e0b'},
-        ]
-    },
-    'CHEK2': {
-        'uniprot': 'O96017',
-        'pdb': '2CN5',
-        'domains': 'FHA domain (115-175), Ser/Thr kinase catalytic (220-480)',
-        'length': 543,
-        'domain_list': [
-            {'name': 'SQ/TQ cluster domain', 'start': 19, 'end': 69, 'color': '#8b5cf6'},
-            {'name': 'FHA phosphopeptide-binding', 'start': 115, 'end': 175, 'color': '#3b82f6'},
-            {'name': 'Ser/Thr kinase catalytic', 'start': 220, 'end': 480, 'color': '#ef4444'},
-        ]
-    },
-    'BRCA1': {
-        'uniprot': 'P38398',
-        'pdb': '1JNX',
-        'domains': 'RING-finger (24-65), BRCT tandem repeat 1 (1646-1736), BRCT tandem repeat 2 (1760-1855)',
-        'length': 1863,
-        'domain_list': [
-            {'name': 'RING-finger domain', 'start': 24, 'end': 65, 'color': '#ef4444'},
-            {'name': 'BARD1-binding', 'start': 1, 'end': 109, 'color': '#3b82f6'},
-            {'name': 'BRCT repeat 1', 'start': 1646, 'end': 1736, 'color': '#10b981'},
-            {'name': 'BRCT repeat 2', 'start': 1760, 'end': 1855, 'color': '#f59e0b'},
-        ]
-    },
-    'PTEN': {
-        'uniprot': 'P60484',
-        'pdb': '1D5R',
-        'domains': 'Phosphatase catalytic (14-185), C2 domain (190-350), C-terminal tail (351-403)',
-        'length': 403,
-        'domain_list': [
-            {'name': 'Phosphatase catalytic', 'start': 14, 'end': 185, 'color': '#3b82f6'},
-            {'name': 'C2 domain (membrane-binding)', 'start': 190, 'end': 350, 'color': '#10b981'},
-            {'name': 'C-terminal regulatory tail', 'start': 351, 'end': 403, 'color': '#f59e0b'},
-        ]
-    },
-    'PIK3CA': {
-        'uniprot': 'P42336',
-        'pdb': '4JNX',
-        'domains': 'p85-binding (19-108), Ras-binding RBD (170-290), C2 domain (330-480), PI3K catalytic (800-1048)',
-        'length': 1068,
-        'domain_list': [
-            {'name': 'p85-binding domain', 'start': 19, 'end': 108, 'color': '#8b5cf6'},
-            {'name': 'Ras-binding (RBD)', 'start': 170, 'end': 290, 'color': '#3b82f6'},
-            {'name': 'C2 domain', 'start': 330, 'end': 480, 'color': '#10b981'},
-            {'name': 'Helical domain', 'start': 517, 'end': 696, 'color': '#f59e0b'},
-            {'name': 'PI3K catalytic kinase', 'start': 800, 'end': 1048, 'color': '#ef4444'},
-        ]
-    },
-    'AKT1': {
-        'uniprot': 'P31749',
-        'pdb': '3O96',
-        'domains': 'PH domain (5-108), Protein kinase catalytic (150-408), AGC-kinase C-terminal (409-480)',
-        'length': 480,
-        'domain_list': [
-            {'name': 'PH domain (PIP3-binding)', 'start': 5, 'end': 108, 'color': '#3b82f6'},
-            {'name': 'Kinase catalytic domain', 'start': 150, 'end': 408, 'color': '#ef4444'},
-            {'name': 'AGC-kinase C-terminal', 'start': 409, 'end': 480, 'color': '#10b981'},
-        ]
-    },
-    'MTOR': {
-        'uniprot': 'P42345',
-        'pdb': '4JSP',
-        'domains': 'HEAT repeats (1-1380), FAT domain (1382-2000), FRB (2015-2114), PI3K-kinase (2181-2516)',
-        'length': 2549,
-        'domain_list': [
-            {'name': 'HEAT repeats', 'start': 1, 'end': 1380, 'color': '#3b82f6'},
-            {'name': 'FAT domain', 'start': 1382, 'end': 2000, 'color': '#10b981'},
-            {'name': 'FRB rapamycin-binding', 'start': 2015, 'end': 2114, 'color': '#f59e0b'},
-            {'name': 'PI3K-related kinase', 'start': 2181, 'end': 2516, 'color': '#ef4444'},
-        ]
-    },
-    'EGFR': {
-        'uniprot': 'P00533',
-        'pdb': '1M17',
-        'domains': 'Receptor L1 (25-165), CR1 (166-310), L2 (311-480), CR2 (481-645), Kinase (712-968)',
-        'length': 1210,
-        'domain_list': [
-            {'name': 'Extracellular Domain I (L1)', 'start': 25, 'end': 165, 'color': '#3b82f6'},
-            {'name': 'Extracellular Domain II (CR1)', 'start': 166, 'end': 310, 'color': '#8b5cf6'},
-            {'name': 'Extracellular Domain III (L2)', 'start': 311, 'end': 480, 'color': '#3b82f6'},
-            {'name': 'Transmembrane segment', 'start': 646, 'end': 668, 'color': '#f59e0b'},
-            {'name': 'Tyrosine kinase catalytic', 'start': 712, 'end': 968, 'color': '#ef4444'},
-        ]
-    },
-    'KRAS': {
-        'uniprot': 'P01116',
-        'pdb': '4OBE',
-        'domains': 'Ras GTPase catalytic (1-165), Hypervariable C-terminal membrane anchor (166-188)',
-        'length': 188,
-        'domain_list': [
-            {'name': 'GTPase Switch I & II core', 'start': 1, 'end': 165, 'color': '#3b82f6'},
-            {'name': 'Hypervariable region (HVR)', 'start': 166, 'end': 185, 'color': '#10b981'},
-            {'name': 'CAAX prenylation motif', 'start': 185, 'end': 188, 'color': '#ef4444'},
-        ]
-    },
-    'BRAF': {
-        'uniprot': 'P15056',
-        'pdb': '4MNE',
-        'domains': 'RBD Ras-binding (156-227), C1 domain (235-280), Protein kinase catalytic (457-717)',
-        'length': 766,
-        'domain_list': [
-            {'name': 'Ras-binding domain (RBD)', 'start': 156, 'end': 227, 'color': '#3b82f6'},
-            {'name': 'C1 phorbol-ester binding', 'start': 235, 'end': 280, 'color': '#8b5cf6'},
-            {'name': 'Ser/Thr kinase catalytic', 'start': 457, 'end': 717, 'color': '#ef4444'},
-            {'name': 'Activation loop / V600 hotspot', 'start': 596, 'end': 601, 'color': '#f59e0b'},
-        ]
+
+    preferred.sort(key=lambda f: f["start"])
+    segments = []
+    for index, feature in enumerate(preferred[:MAX_DOMAINS_PER_PROTEIN]):
+        segments.append(
+            {
+                "name": feature["name"],
+                "start": feature["start"],
+                "end": feature["end"],
+                "color": DOMAIN_PALETTE[index % len(DOMAIN_PALETTE)],
+            }
+        )
+    return segments
+
+
+def resolve_protein_annotation(
+    preferred_name: str,
+    string_id: str = "",
+    taxon_id: str = "",
+    timeout: float = DEFAULT_TIMEOUT,
+) -> Dict[str, Any]:
+    """Resolve UniProt accession, sequence length, domains and a PDB entry for a protein.
+
+    Works for any protein in any organism by querying the UniProt REST API with the
+    STRING cross-reference (falling back to a reviewed gene-name lookup). Returns an
+    empty-but-well-formed record when nothing can be resolved, so callers never have
+    to substitute placeholder values.
+    """
+    empty: Dict[str, Any] = {"uniprot": "", "pdb": "", "length": 0, "domain_list": [], "domains": ""}
+    query = _uniprot_query(preferred_name, string_id, taxon_id)
+    if not query:
+        return empty
+
+    url = (
+        f"{UNIPROT_SEARCH_URL}?query={urllib.parse.quote(query)}"
+        f"&fields={UNIPROT_FIELDS}&format=json&size=1"
+    )
+    payload = _http_get_json(url, timeout)
+    results = (payload or {}).get("results") or []
+    if not results:
+        LOGGER.info("No UniProt entry resolved for %s (%s)", preferred_name or "?", string_id or "no STRING id")
+        return empty
+
+    entry = results[0]
+    pdb_ids = [
+        xref.get("id")
+        for xref in entry.get("uniProtKBCrossReferences", [])
+        if xref.get("database") == "PDB" and xref.get("id")
+    ]
+    domain_list = _extract_domains(entry)
+    return {
+        "uniprot": entry.get("primaryAccession", ""),
+        "pdb": pdb_ids[0] if pdb_ids else "",
+        "length": (entry.get("sequence") or {}).get("length", 0) or 0,
+        "domain_list": domain_list,
+        "domains": ", ".join(f"{d['name']} ({d['start']}-{d['end']})" for d in domain_list),
     }
-}
 
 
 def parse_tsv(filepath: str) -> Tuple[List[str], List[Dict[str, str]]]:
@@ -239,35 +207,12 @@ def parse_ppi_stats(filepath: str) -> Dict[str, Any]:
     return rows[0] if rows else {}
 
 
-def fetch_structure_coords(uniprot_acc: str, pdb_fallback: str = "") -> List[List[Any]]:
-    """Fetch Alpha-Carbon (CA) backbone coordinates [x, y, z, plddt, res_name, res_num] for 3D rendering."""
-    if not uniprot_acc and not pdb_fallback:
-        return []
-    
-    pdb_text = None
-    if uniprot_acc:
-        try:
-            url = f"https://alphafold.ebi.ac.uk/api/prediction/{uniprot_acc}"
-            req = urllib.request.Request(url, headers={"User-Agent": "ScienceSkills-STRING/1.0"})
-            with urllib.request.urlopen(req, timeout=3) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                if data and isinstance(data, list) and data[0].get("pdbUrl"):
-                    with urllib.request.urlopen(data[0]["pdbUrl"], timeout=3) as pdb_resp:
-                        pdb_text = pdb_resp.read().decode("utf-8")
-        except Exception:
-            pass
+def parse_pdb_ca_atoms(pdb_text: str) -> List[List[Any]]:
+    """Extract centered Alpha-Carbon records ``[x, y, z, bfactor, res_name, res_num]``.
 
-    if not pdb_text and pdb_fallback:
-        try:
-            url = f"https://files.rcsb.org/download/{pdb_fallback}.pdb"
-            with urllib.request.urlopen(url, timeout=3) as pdb_resp:
-                pdb_text = pdb_resp.read().decode("utf-8")
-        except Exception:
-            pass
-
-    if not pdb_text:
-        return []
-
+    Pure function over PDB text so it can be unit-tested against real downloaded
+    structures without any network access.
+    """
     ca_residues: List[List[Any]] = []
     for line in pdb_text.splitlines():
         if line.startswith("ATOM") and line[12:16].strip() == "CA":
@@ -277,10 +222,10 @@ def fetch_structure_coords(uniprot_acc: str, pdb_fallback: str = "") -> List[Lis
                 x = float(line[30:38].strip())
                 y = float(line[38:46].strip())
                 z = float(line[46:54].strip())
-                b = float(line[60:66].strip()) if len(line) >= 66 else 80.0
-                ca_residues.append([round(x, 2), round(y, 2), round(z, 2), round(b, 1), res_name, res_num])
-            except Exception:
+                b = float(line[60:66].strip()) if len(line) >= 66 else 0.0
+            except ValueError:
                 continue
+            ca_residues.append([round(x, 2), round(y, 2), round(z, 2), round(b, 1), res_name, res_num])
 
     # Center coordinates around origin (0, 0, 0)
     if ca_residues:
@@ -295,6 +240,50 @@ def fetch_structure_coords(uniprot_acc: str, pdb_fallback: str = "") -> List[Lis
     return ca_residues
 
 
+def fetch_structure_coords(
+    uniprot_acc: str,
+    pdb_fallback: str = "",
+    timeout: float = DEFAULT_TIMEOUT,
+) -> Tuple[List[List[Any]], str]:
+    """Download real backbone coordinates for a protein.
+
+    Tries the AlphaFold prediction for ``uniprot_acc`` first, then the experimental
+    RCSB entry ``pdb_fallback``. Returns ``(residues, source)`` where ``source`` is
+    ``"alphafold"``, ``"rcsb"`` or ``""`` when nothing could be retrieved. Failures are
+    logged rather than silently swallowed, so an outage is distinguishable from a
+    protein that genuinely has no structure.
+    """
+    if not uniprot_acc and not pdb_fallback:
+        return [], ""
+
+    if uniprot_acc:
+        metadata = _http_get_json(ALPHAFOLD_API_URL.format(accession=uniprot_acc), timeout)
+        pdb_url = ""
+        if isinstance(metadata, list) and metadata:
+            pdb_url = metadata[0].get("pdbUrl", "")
+        elif isinstance(metadata, dict):
+            pdb_url = metadata.get("pdbUrl", "")
+        if pdb_url:
+            payload = _http_get(pdb_url, timeout)
+            if payload is not None:
+                residues = parse_pdb_ca_atoms(payload.decode("utf-8", errors="replace"))
+                if residues:
+                    LOGGER.debug("AlphaFold structure resolved for %s (%d residues)", uniprot_acc, len(residues))
+                    return residues, "alphafold"
+        LOGGER.info("No AlphaFold model retrieved for %s", uniprot_acc)
+
+    if pdb_fallback:
+        payload = _http_get(RCSB_DOWNLOAD_URL.format(pdb_id=pdb_fallback), timeout)
+        if payload is not None:
+            residues = parse_pdb_ca_atoms(payload.decode("utf-8", errors="replace"))
+            if residues:
+                LOGGER.debug("RCSB structure %s resolved (%d residues)", pdb_fallback, len(residues))
+                return residues, "rcsb"
+        LOGGER.info("No experimental structure retrieved for PDB entry %s", pdb_fallback)
+
+    return [], ""
+
+
 def build_dashboard_html(
     title: str = "STRING Database Analysis Dashboard",
     map_file: Optional[str] = None,
@@ -303,39 +292,77 @@ def build_dashboard_html(
     enrichment_file: Optional[str] = None,
     svg_file: Optional[str] = None,
     ranked_file: Optional[str] = None,
+    fetch_structures: bool = True,
+    structure_timeout: float = DEFAULT_TIMEOUT,
 ) -> str:
-    """Construct complete standalone dashboard HTML with native 3D macromolecular canvas and rich analytics."""
-    
+    """Construct a standalone dashboard from STRING CLI output files.
+
+    Args:
+      title: Dashboard heading.
+      map_file / network_file / ppi_file / enrichment_file: TSV or JSON files produced
+        by ``string_cli.py``. Every metric, node, edge and pathway shown in the output
+        comes from these files.
+      svg_file / ranked_file: Optional supplementary inputs.
+      fetch_structures: When True, resolve UniProt annotations and download AlphaFold /
+        RCSB coordinates for each mapped protein. Set to False for deterministic,
+        fully offline builds - the viewer then shows an explicit empty state.
+      structure_timeout: Per-request timeout (seconds) for the external lookups.
+    """
+
+    annotation_cache: Dict[str, Dict[str, Any]] = {}
+    structures: Dict[str, List[List[Any]]] = {}
+    structure_sources: Dict[str, str] = {}
+
+    def annotate(preferred_name: str, string_id: str, taxon_id: str) -> Dict[str, Any]:
+        """Resolve (and cache) live annotation + structure for one protein."""
+        empty = {"uniprot": "", "pdb": "", "length": 0, "domain_list": [], "domains": ""}
+        if not fetch_structures:
+            return empty
+        cache_key = string_id or preferred_name
+        if cache_key in annotation_cache:
+            return annotation_cache[cache_key]
+
+        info = resolve_protein_annotation(
+            preferred_name=preferred_name,
+            string_id=string_id,
+            taxon_id=taxon_id,
+            timeout=structure_timeout,
+        )
+        annotation_cache[cache_key] = info
+
+        if info.get("uniprot") or info.get("pdb"):
+            coords, source = fetch_structure_coords(
+                info.get("uniprot", ""), info.get("pdb", ""), timeout=structure_timeout
+            )
+            if coords:
+                structures[preferred_name] = coords
+                structure_sources[preferred_name] = source
+        return info
+
     # 1. Parse Mapping Data
     _, mapped_rows = parse_tsv(map_file) if map_file else ([], [])
     proteins = []
-    structures: Dict[str, List[List[Any]]] = {}
 
     for r in mapped_rows:
-        pname = r.get("preferredName", r.get("queryItem", "N/A"))
-        annot_info = COMMON_PROTEIN_ANNOTATIONS.get(pname.upper(), {})
-        uniprot_id = annot_info.get("uniprot", "")
-        pdb_id = annot_info.get("pdb", "")
-        domain_list = annot_info.get("domain_list", [])
-        
+        pname = r.get("preferredName", r.get("queryItem", "")) or r.get("queryItem", "")
+        string_id = r.get("stringId", "")
+        taxon = r.get("ncbiTaxonId", "")
+        info = annotate(pname, string_id, taxon)
+
         proteins.append({
             "queryItem": r.get("queryItem", pname),
             "preferredName": pname,
-            "stringId": r.get("stringId", "N/A"),
+            "stringId": string_id or "",
             "annotation": r.get("annotation", ""),
-            "ncbiTaxonId": r.get("ncbiTaxonId", "9606"),
+            "ncbiTaxonId": taxon,
             "taxonName": r.get("taxonName", ""),
-            "uniprotId": uniprot_id,
-            "pdbId": pdb_id,
-            "domains": annot_info.get("domains", ""),
-            "domainList": domain_list,
-            "seqLength": annot_info.get("length", 0),
+            "uniprotId": info.get("uniprot", ""),
+            "pdbId": info.get("pdb", ""),
+            "domains": info.get("domains", ""),
+            "domainList": info.get("domain_list", []),
+            "seqLength": info.get("length", 0),
+            "structureSource": structure_sources.get(pname, ""),
         })
-
-        # Pre-extract structure coordinates for instant 0ms zero-latency rendering
-        coords = fetch_structure_coords(uniprot_id, pdb_id)
-        if coords:
-            structures[pname] = coords
 
     # 2. Parse PPI Stats
     ppi_data = parse_ppi_stats(ppi_file) if ppi_file else {}
@@ -350,9 +377,9 @@ def build_dashboard_html(
     edges = []
     for r in net_rows:
         try:
-            score_val = float(r.get("score", 0.4))
+            score_val = float(r.get("score", 0.0) or 0.0)
         except ValueError:
-            score_val = 0.4
+            score_val = 0.0
         edges.append({
             "source": r.get("preferredName_A", r.get("stringId_A", "")),
             "target": r.get("preferredName_B", r.get("stringId_B", "")),
@@ -363,32 +390,28 @@ def build_dashboard_html(
             "ascore": float(r.get("ascore", 0.0) or 0.0),
         })
 
-    # Fallback if mapping file was absent
+    # Derive nodes from the network when no mapping file was supplied
     if not proteins and edges:
         seen_nodes = set()
         for e in edges:
             for n in (e["source"], e["target"]):
                 if n and n not in seen_nodes:
                     seen_nodes.add(n)
-                    annot_info = COMMON_PROTEIN_ANNOTATIONS.get(n.upper(), {})
-                    uniprot_id = annot_info.get("uniprot", "")
-                    pdb_id = annot_info.get("pdb", "")
+                    info = annotate(n, "", "")
                     proteins.append({
                         "queryItem": n,
                         "preferredName": n,
                         "stringId": n,
-                        "annotation": "Mapped from interaction network",
-                        "ncbiTaxonId": "9606",
+                        "annotation": "Derived from interaction network edges",
+                        "ncbiTaxonId": "",
                         "taxonName": "",
-                        "uniprotId": uniprot_id,
-                        "pdbId": pdb_id,
-                        "domains": annot_info.get("domains", ""),
-                        "domainList": annot_info.get("domain_list", []),
-                        "seqLength": annot_info.get("length", 0),
+                        "uniprotId": info.get("uniprot", ""),
+                        "pdbId": info.get("pdb", ""),
+                        "domains": info.get("domains", ""),
+                        "domainList": info.get("domain_list", []),
+                        "seqLength": info.get("length", 0),
+                        "structureSource": structure_sources.get(n, ""),
                     })
-                    coords = fetch_structure_coords(uniprot_id, pdb_id)
-                    if coords:
-                        structures[n] = coords
 
     # 4. Parse Functional Enrichment
     _, enrich_rows = parse_tsv(enrichment_file) if enrichment_file else ([], [])
@@ -437,8 +460,17 @@ def build_dashboard_html(
         "enrichment": enrichment_data[:150],
         "categories": sorted(list(categories_set)),
         "structures": structures,
+        "structureSources": structure_sources,
     }
+    LOGGER.info(
+        "Dashboard payload: %d protein(s), %d edge(s), %d enrichment term(s), %d structure(s) resolved",
+        len(proteins),
+        len(edges),
+        len(enrichment_data),
+        len(structures),
+    )
     data_json = json.dumps(app_data)
+
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -502,7 +534,7 @@ def build_dashboard_html(
   }}
 
   body {{
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-family: system-ui, sans-serif;
     background-color: var(--bg-secondary);
     color: var(--text-primary);
     line-height: 1.5;
@@ -1236,9 +1268,13 @@ def build_dashboard_html(
       <div class="viewer-3d-box">
         <canvas id="mol3dCanvas"></canvas>
         <div id="molTooltip" style="position:absolute;top:12px;left:12px;background:rgba(15,23,42,0.85);color:#f9fafb;padding:0.35rem 0.65rem;border-radius:0.375rem;font-size:0.75rem;border:1px solid #374151;pointer-events:none;display:none;"></div>
+        <div id="molEmptyState" style="position:absolute;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;gap:0.5rem;text-align:center;padding:1.5rem;color:var(--text-muted);font-size:0.9rem;"></div>
       </div>
 
-      <!-- AlphaFold pLDDT Legend -->
+      <!-- Structure provenance: states exactly which database the coordinates came from -->
+      <div id="structureSourceNote" style="font-size:0.75rem;color:var(--text-secondary);margin-top:0.4rem;"></div>
+
+      <!-- AlphaFold pLDDT Legend (shown only for AlphaFold predicted models) -->
       <div class="plddt-legend" id="plddtLegend">
         <span style="font-weight:600;">Model Confidence:</span>
         <div class="plddt-item"><div class="plddt-color-box" style="background:#0053D6;"></div> Very high (pLDDT &gt; 90)</div>
@@ -1444,7 +1480,7 @@ def build_dashboard_html(
 
       const val = ((maxNegLog / 4) * i).toFixed(1);
       ctx.fillStyle = textColor;
-      ctx.font = '10px -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.font = '10px system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText(val, x, height - padBottom + 15);
     }}
@@ -1460,7 +1496,7 @@ def build_dashboard_html(
 
       // Pathway Label
       ctx.fillStyle = textColor;
-      ctx.font = '11px -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.font = '11px system-ui, sans-serif';
       ctx.textAlign = 'right';
       const label = item.description.length > 24 ? item.description.substring(0, 24) + '...' : item.description;
       ctx.fillText(label, padLeft - 12, y + 4);
@@ -1813,7 +1849,7 @@ def build_dashboard_html(
 
       // Centered Label inside Node
       ctx.fillStyle = isEgoMember || isSelected ? '#ffffff' : (isDark ? '#9ca3af' : '#64748b');
-      ctx.font = '700 10.5px -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.font = '700 10.5px system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(n.id, n.x, n.y);
@@ -1901,6 +1937,9 @@ def build_dashboard_html(
   const btnToggleSpin = document.getElementById('btnToggleSpin');
   const btnResetMolCamera = document.getElementById('btnResetMolCamera');
   const domainTrackBox = document.getElementById('domainTrackBox');
+  const molEmptyState = document.getElementById('molEmptyState');
+  const structureSourceNote = document.getElementById('structureSourceNote');
+  const plddtLegend = document.getElementById('plddtLegend');
 
   let molCtx = mol3dCanvas.getContext('2d');
   let currentProtein = null;
@@ -1936,64 +1975,6 @@ def build_dashboard_html(
     mol3dCanvas.height = Math.round(rect.height * dpr);
   }}
 
-  // Procedural 3D Backbone Generator (Guarantees every protein has a realistic 3D model)
-  function generateProceduralBackbone(protein) {{
-    const seqLen = protein.seqLength || 250;
-    const residues = [];
-    const aminoAcids = ['ALA', 'LEU', 'VAL', 'ILE', 'PHE', 'TRP', 'TYR', 'MET', 'GLU', 'ASP', 'LYS', 'ARG', 'GLN', 'ASN', 'HIS', 'PRO', 'SER', 'THR', 'GLY', 'CYS'];
-    
-    let x = 0, y = 0, z = 0;
-    let heading = 0;
-    let pitch = 0;
-
-    for (let i = 1; i <= Math.min(seqLen, 450); i++) {{
-      const resName = aminoAcids[i % aminoAcids.length];
-      const secType = (Math.floor(i / 20) % 3);
-      let plddt = 75 + Math.sin(i * 0.1) * 18;
-
-      if (secType === 0) {{
-        // Alpha helix
-        heading += 0.95;
-        pitch += 0.2;
-        x += Math.cos(heading) * 3.8;
-        y += Math.sin(heading) * 3.8;
-        z += 1.5;
-        plddt = Math.max(88, plddt);
-      }} else if (secType === 1) {{
-        // Beta strand / extended
-        heading += 0.2;
-        x += Math.cos(heading) * 3.4;
-        y += Math.sin(heading) * 3.4;
-        z += (i % 2 === 0 ? 1.8 : -1.8);
-        plddt = Math.max(72, plddt);
-      }} else {{
-        // Loop / coil
-        heading += (Math.sin(i) * 1.5);
-        pitch += (Math.cos(i) * 1.2);
-        x += Math.cos(heading) * 3.0;
-        y += Math.sin(pitch) * 3.0;
-        z += Math.sin(i * 0.5) * 2.5;
-        plddt = Math.max(45, plddt - 15);
-      }}
-
-      residues.push([round2(x), round2(y), round2(z), Math.min(99.0, Math.max(35.0, round1(plddt))), resName, i]);
-    }}
-
-    // Center coordinates
-    const avgX = residues.reduce((acc, r) => acc + r[0], 0) / residues.length;
-    const avgY = residues.reduce((acc, r) => acc + r[1], 0) / residues.length;
-    const avgZ = residues.reduce((acc, r) => acc + r[2], 0) / residues.length;
-    residues.forEach(r => {{
-      r[0] = round2(r[0] - avgX);
-      r[1] = round2(r[1] - avgY);
-      r[2] = round2(r[2] - avgZ);
-    }});
-
-    return residues;
-  }}
-
-  function round1(v) {{ return Math.round(v * 10) / 10; }}
-  function round2(v) {{ return Math.round(v * 100) / 100; }}
 
   // Color mappings
   function getResidueColor(res, colorScheme, isHighlighted) {{
@@ -2249,7 +2230,8 @@ def build_dashboard_html(
       molTooltip.style.display = 'block';
       molTooltip.style.left = `${{mouseX + 12}}px`;
       molTooltip.style.top = `${{mouseY + 12}}px`;
-      molTooltip.innerHTML = `<strong>${{nearest[4]}} ${{nearest[5]}}</strong> (pLDDT: ${{nearest[3]}})`;
+      const metricLabel = ((appData.structureSources || {{}})[(currentProtein || {{}}).preferredName] === 'alphafold') ? 'pLDDT' : 'B-factor';
+      molTooltip.innerHTML = `<strong>${{nearest[4]}} ${{nearest[5]}}</strong> (${{metricLabel}}: ${{nearest[3]}})`;
     }} else {{
       molTooltip.style.display = 'none';
     }}
@@ -2260,26 +2242,68 @@ def build_dashboard_html(
     currentProtein = protein;
     highlightedDomainRange = null;
 
-    // 1. Coordinates from Embedded Structures or Procedural Generator
-    if (appData.structures && appData.structures[protein.preferredName]) {{
-      activeResidues = appData.structures[protein.preferredName];
+    // 1. Coordinates come exclusively from structures resolved at build time.
+    //    Nothing is synthesized: if no structure was retrieved we say so.
+    const resolved = (appData.structures && appData.structures[protein.preferredName]) || null;
+    const source = (appData.structureSources && appData.structureSources[protein.preferredName]) || '';
+    activeResidues = resolved || [];
+
+    if (activeResidues.length > 0) {{
+      mol3dCanvas.style.display = 'block';
+      molEmptyState.style.display = 'none';
+      const isAlphaFold = (source === 'alphafold');
+      plddtLegend.style.display = isAlphaFold ? 'flex' : 'none';
+      molColorSelect.querySelector('option[value="plddt"]').disabled = !isAlphaFold;
+      if (!isAlphaFold && molColorSelect.value === 'plddt') molColorSelect.value = 'spectrum';
+      structureSourceNote.textContent = isAlphaFold
+        ? `Structure: AlphaFold DB predicted model for ${{protein.uniprotId}} (${{activeResidues.length}} residues, colours show pLDDT confidence).`
+        : `Structure: RCSB PDB experimental entry ${{protein.pdbId}} (${{activeResidues.length}} residues).`;
     }} else {{
-      activeResidues = generateProceduralBackbone(protein);
+      mol3dCanvas.style.display = 'none';
+      plddtLegend.style.display = 'none';
+      structureSourceNote.textContent = '';
+      molEmptyState.innerHTML = `
+        <strong>No structure available for ${{escapeHtml(protein.preferredName)}}</strong>
+        <span>No AlphaFold or RCSB PDB coordinates could be retrieved for this protein,
+        so no model is displayed.</span>
+      `;
+      molEmptyState.style.display = 'flex';
     }}
 
     // 2. Render Domain Architecture Track
     renderDomainTrack(protein);
 
     // 3. Reset 3D Canvas
-    resizeMolCanvas();
     if (molAnimFrame) cancelAnimationFrame(molAnimFrame);
-    render3DMolecule();
+    if (activeResidues.length > 0) {{
+      resizeMolCanvas();
+      render3DMolecule();
+    }}
   }}
 
   // Interactive Domain Track
   function renderDomainTrack(protein) {{
-    const seqLen = protein.seqLength || (activeResidues.length || 300);
+    const seqLen = protein.seqLength || 0;
     const domainList = protein.domainList || [];
+
+    if (!seqLen || domainList.length === 0) {{
+      domainTrackBox.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.85rem;">
+          <strong>Protein Architecture & Functional Domains</strong>
+          <span style="font-size:0.75rem;color:var(--text-muted);">
+            ${{seqLen ? 'Sequence Length: ' + seqLen + ' aa' : 'Sequence length unavailable'}}
+          </span>
+        </div>
+        <div style="font-size:0.8rem;color:var(--text-muted);padding:0.5rem 0;">
+          No UniProt domain annotation was resolved for ${{escapeHtml(protein.preferredName)}}.
+        </div>
+        <div style="font-size:0.75rem;color:var(--text-secondary);">
+          UniProt: <code>${{escapeHtml(protein.uniprotId || '—')}}</code> |
+          PDB: <code>${{escapeHtml(protein.pdbId || '—')}}</code>
+        </div>
+      `;
+      return;
+    }}
 
     let domainsHtml = `
       <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.85rem;">
@@ -2304,8 +2328,8 @@ def build_dashboard_html(
     domainsHtml += `
       </div>
       <div style="font-size:0.75rem;color:var(--text-secondary);display:flex;justify-content:space-between;align-items:center;">
-        <span>Click or hover domain chips to highlight on 3D structure.</span>
-        <span>UniProt: <code>${{escapeHtml(protein.uniprotId || 'P04637')}}</code> | PDB: <code>${{escapeHtml(protein.pdbId || '1TUP')}}</code></span>
+        <span>Domains from UniProt. Click or hover domain chips to highlight on the 3D structure.</span>
+        <span>UniProt: <code>${{escapeHtml(protein.uniprotId || '—')}}</code> | PDB: <code>${{escapeHtml(protein.pdbId || '—')}}</code></span>
       </div>
     `;
 

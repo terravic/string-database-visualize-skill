@@ -1,0 +1,41 @@
+[project]
+name = "string-database-visualize-skill"
+version = "1.1.0"
+description = "Science Skill and CLI for the STRING Database API v12.0 (PPI networks, functional enrichment, GSEA, interactive dashboards)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+
+# Runtime dependency of skills/string_database/scripts/string_cli.py.
+# Mirrors the PEP 723 inline metadata in the script so non-`uv` environments
+# (plain venv + pip) can install the same set.
+dependencies = [
+    "polite-http",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+string-cli = "string_cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["error::DeprecationWarning"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+# F401 unused imports, F841 unused variables, E722 bare except, B-series bug
+# patterns: these are the classes of defect the code review flagged, so they are
+# enforced in CI. Stylistic modernization (pyupgrade) is deliberately not enforced.
+select = ["E4", "E7", "E9", "F", "B"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011"]

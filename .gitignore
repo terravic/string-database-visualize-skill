@@ -34,7 +34,7 @@ yarn-error.log*
 *.tfstate.*
 *.tfvars
 
-# --- Data (keep out of git; use BigQuery / GCS) ---
+# --- Data (keep out of git) ---
 *.csv
 *.parquet
 *.avro
@@ -64,4 +64,3 @@ notes/
 # Per-component build backlogs — dev working docs, deliberately unshared. The committed
 # per-component README carries what a reader needs; BUILD-NOTES carries what is still owed.
 BUILD-NOTES.md
-

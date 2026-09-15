@@ -23,11 +23,27 @@ If `uv` is not installed:
 curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
+Without `uv`, use a virtualenv instead: `pip install -r requirements.txt` and call the script with `python`.
+
+### Output, Logging and Exit Codes
+- **stdout** contains only result lines (summaries and `Saved ... to: <path>`); parse these.
+- **stderr** contains structured log records. Increase verbosity with `--log-level DEBUG` placed *before* the subcommand, or set `STRING_CLI_LOG_LEVEL`.
+- **Exit codes**: `0` success, `1` runtime/API/filesystem failure, `2` usage error (missing input files or credentials). Always check the exit code before trusting an output file.
+
+### Credentials
+The Values/Ranks workflow needs an API key. Pass `--api_key` or export `STRING_API_KEY`. Never hardcode a key into a script or commit it.
+
 ### Licensing and Access Notice
 - Academic and non-profit usage of STRING is freely permitted under CC-BY 4.0.
 - Commercial usage requires a license from the STRING consortium.
 - Review full license conditions at `https://string-db.org/cgi/access`.
 - License verification state is tracked in `.licenses/string_database_LICENSE.txt`.
+
+---
+
+## Data Provenance Guarantee
+
+Everything this skill outputs comes from a live STRING API v12.0 response, a live UniProt / AlphaFold / RCSB lookup, or a file the user supplied. There are no built-in gene tables, cached payloads or synthesized structures. If a value cannot be resolved, the tool reports it as unavailable rather than substituting a placeholder - report such gaps to the user honestly.
 
 ---
 
@@ -47,6 +63,13 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
    - For TSV inspection: `head -n 20 <output_file>`
    - For specific column extraction: `cut -f 1,2,6 <output_file> | head -n 20`
    - For pattern matching: `grep -i "<term>" <output_file>`
+
+5. **Check Exit Codes and Logs**:
+   A non-zero exit code means the output file is absent or incomplete. Read the stderr log line (it includes actionable `HINT:` guidance for bad taxon IDs or unmappable identifiers) before retrying.
+
+6. **Chaining Identifier Files**:
+   `--identifiers @path/to/file` reads one identifier per line. Blank lines and `#` comments are skipped, only the first tab-delimited field of each line is used, and a leading STRING TSV header row is dropped — so a `map`/`network` result table can be fed straight into the next subcommand without preprocessing.
+
 
 ---
 
@@ -217,6 +240,11 @@ Use this workflow when you have full-genome differential expression data (e.g. s
      --output results/api_key.json
    ```
 
+   The response carries a `note` saying the key activates within 30 minutes; in
+   practice it is often usable immediately. If a submit returns `{"status": "error"}`
+   the CLI logs STRING's message and exits 1 - wait and retry rather than minting
+   another key. Reuse an existing key from `STRING_API_KEY` whenever one is available.
+
 2. **Prepare Ranked Input TSV**:
    Format: Two columns (Gene Symbol/Identifier \t Numeric Rank Score), no header.
    Example:
@@ -227,24 +255,32 @@ Use this workflow when you have full-genome differential expression data (e.g. s
    MYC	-4.20
    BCL2	-6.10
    ```
+   Malformed rows (missing score, non-numeric score, empty identifier) are reported with line numbers in the log and skipped; if nothing valid remains the command exits 1 without contacting the API.
 
 3. **Submit Ranked Dataset and Wait for Results**:
    ```bash
-   # Submit job
+   # Keep the key out of shell history and process listings
+   export STRING_API_KEY="<API_KEY>"
+
+   # Submit job (optionally add --rank_direction -1 or 1 to test a single tail)
    uv run skills/string_database/scripts/string_cli.py valuesranks-submit \
      --input_file sample_data/synthetic_ranked_expression.tsv \
      --species 9606 \
-     --api_key "<API_KEY>" \
      --output results/valuesranks_job.json
 
-   # Poll until completion and download final TSV
+   # Poll until completion and download final TSV (transient errors are retried)
    uv run skills/string_database/scripts/string_cli.py valuesranks-status \
      --job_id "<JOB_ID>" \
-     --api_key "<API_KEY>" \
      --wait \
-     --timeout 300 \
+     --timeout 600 \
      --output results/valuesranks_results.tsv
    ```
+
+   Job statuses are `queued`, `running`, `failed` and `success`. On success the CLI
+   follows the absolute `download_url` from the status record (there is no separate
+   results endpoint) and writes the enrichment TSV to `--output`. Without `--wait`
+   the raw status JSON is written instead. See
+   [references/valuesranks.md](references/valuesranks.md) for the output schema.
 
 ---
 
@@ -273,7 +309,7 @@ Use this workflow to identify orthologs and compare protein interactions between
 Use this workflow to generate a standalone interactive HTML dashboard when presenting evaluation results to users in AI agent harnesses supporting HTML preview panes.
 
 1. **Process Analysis Datasets**:
-   Run mapping, network extraction, PPI enrichment, and functional enrichment.
+   Run mapping, network extraction, PPI enrichment, and functional enrichment first (Workflows 1 and 2). At least one output file must be supplied; the command exits non-zero if a named file is missing, so a "successful" run always means real data was rendered.
 
 2. **Generate Standalone Dashboard**:
    ```bash
@@ -282,9 +318,16 @@ Use this workflow to generate a standalone interactive HTML dashboard when prese
      --map_file results/mapped_genes.tsv \
      --network_file results/network_edges.tsv \
      --ppi_file results/ppi_enrichment.tsv \
-     --enrichment_file results/enrichment_filtered.tsv \
+     --enrichment_file results/enrichment_kegg.tsv \
      --output results/dashboard.html
    ```
+
+   What the dashboard renders:
+   - Metrics, network edges and enrichment tables come **only** from the files above.
+   - For each mapped protein the builder resolves a UniProt accession, sequence length and domain features live, then downloads the AlphaFold model (or the RCSB experimental entry) for the 3D viewer. Each structure is labelled with its source database.
+   - Proteins with no resolvable structure or annotation display an explicit "not available" state; nothing is invented to fill the panel.
+
+   Add `--no-fetch-structures` for a deterministic, fully offline build (no UniProt/AlphaFold/RCSB traffic), and `--structure-timeout <seconds>` to bound slow lookups.
 
 3. **Emit as User-Facing Artifact**:
    When working in an agent conversation, emit the HTML file as a user-facing artifact named `dashboard.html` with `ArtifactMetadata: { UserFacing: true, Summary: "Interactive Evaluation Dashboard", RequestFeedback: false }`. This renders immediately in the preview pane.
