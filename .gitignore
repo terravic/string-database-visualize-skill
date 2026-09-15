@@ -11,6 +11,7 @@ env/
 .health-venv/
 .python-version
 .pytest_cache/
+uv.lock
 
 # --- Jupyter / Colab ---
 .ipynb_checkpoints/

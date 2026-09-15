@@ -34,9 +34,6 @@ There are no built-in gene tables, no recorded API responses, and no synthesized
 
 ```
 string-database-visualize-skill/
-├── .github/
-│   └── workflows/
-│       └── ci.yml                 # lint + offline tests + live tests + artifact regeneration
 ├── .gitignore
 ├── .licenses/
 │   └── string_database_LICENSE.txt
