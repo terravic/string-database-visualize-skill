@@ -4,16 +4,32 @@ These tests exercise the real parser and resolver imported from the skill; no
 network access and no fixtures on disk are required.
 """
 
+import io
 import os
+import sys
 import tempfile
+import tomllib
 import unittest
 
-from harness import run_cli  # noqa: F401  (ensures scripts dir is on sys.path)
-from string_cli import build_parser, resolve_identifiers
+from harness import REPO_ROOT, run_cli
+from string_cli import (
+    _handle_valuesranks_success,
+    build_parser,
+    emit,
+    fetch_absolute_text,
+    require_api_key,
+    resolve_identifiers,
+)
 
 
 class TestCLIParsing(unittest.TestCase):
     def setUp(self):
+        for var in ("STRING_API_KEY", "STRING_CLI_LOG_LEVEL"):
+            prev = os.environ.pop(var, None)
+            if prev is not None:
+                self.addCleanup(os.environ.__setitem__, var, prev)
+            else:
+                self.addCleanup(os.environ.pop, var, None)
         self.parser = build_parser()
 
     def test_species_parser(self):
@@ -86,14 +102,11 @@ class TestCLIParsing(unittest.TestCase):
     def test_api_key_defaults_to_environment_variable(self):
         """Credentials may come from the environment instead of the command line."""
         os.environ["STRING_API_KEY"] = "env-provided-key"
-        try:
-            parser = build_parser()  # defaults are read when the parser is built
-            args = parser.parse_args([
-                "valuesranks-submit", "--input_file", "ranked.tsv", "-s", "9606", "-o", "job.json"
-            ])
-            self.assertEqual(args.api_key, "env-provided-key")
-        finally:
-            del os.environ["STRING_API_KEY"]
+        parser = build_parser()  # defaults are read when the parser is built
+        args = parser.parse_args([
+            "valuesranks-submit", "--input_file", "ranked.tsv", "-s", "9606", "-o", "job.json"
+        ])
+        self.assertEqual(args.api_key, "env-provided-key")
 
     def test_dashboard_parser_flags(self):
         args = self.parser.parse_args([
@@ -112,6 +125,39 @@ class TestCLIParsing(unittest.TestCase):
     def test_log_level_option(self):
         args = self.parser.parse_args(["--log-level", "DEBUG", "species"])
         self.assertEqual(args.log_level, "DEBUG")
+        lower_args = self.parser.parse_args(["--log-level", "debug", "species"])
+        self.assertEqual(lower_args.log_level, "DEBUG")
+
+    def test_parser_rejects_out_of_bounds_numeric_flags(self):
+        bad_invocations = [
+            ["network", "-i", "TP53", "-s", "9606", "--required_score", "-1", "-o", "out.tsv"],
+            ["network", "-i", "TP53", "-s", "9606", "--required_score", "1001", "-o", "out.tsv"],
+            ["network", "-i", "TP53", "-s", "9606", "--add_nodes", "-2", "-o", "out.tsv"],
+            ["enrichment", "-i", "TP53", "-s", "9606", "--limit", "0", "-o", "out.tsv"],
+            ["enrichment", "-i", "TP53", "-s", "9606", "--limit", "-5", "-o", "out.tsv"],
+            ["enrichment", "-i", "TP53", "-s", "9606", "--fdr", "nan", "-o", "out.tsv"],
+            ["enrichment", "-i", "TP53", "-s", "9606", "--fdr", "1.5", "-o", "out.tsv"],
+            ["enrichment", "-i", "TP53", "-s", "9606", "--fdr", "-0.1", "-o", "out.tsv"],
+            ["valuesranks-status", "--job_id", "j1", "--timeout", "0", "-o", "out.tsv"],
+            ["dashboard", "--map_file", "m.tsv", "--structure-timeout", "-5", "-o", "d.html"],
+            ["dashboard", "--map_file", "m.tsv", "--structure-timeout", "nan", "-o", "d.html"],
+            ["dashboard", "--svg_file", "net.svg", "-o", "d.html"],
+            ["dashboard", "--ranked_file", "r.tsv", "-o", "d.html"],
+            ["valuesranks-key", "--output", ""],
+            ["map", "-i", "TP53", "-s", "9606", "-o", "   "],
+            ["map", "-i", "TP53", "-s", "0", "-o", "out.tsv"],
+        ]
+        for argv in bad_invocations:
+            with self.subTest(argv=argv), self.assertRaises(SystemExit) as ctx:
+                self.parser.parse_args(argv)
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_require_api_key_rejects_whitespace(self):
+        for bad in (None, "", "   ", "\t\n"):
+            with self.subTest(api_key=bad), self.assertRaises(SystemExit) as ctx:
+                require_api_key(bad)
+            self.assertEqual(ctx.exception.code, 2)
+        self.assertEqual(require_api_key("  valid-key  "), "valid-key")
 
     def test_parser_rejects_missing_required_output(self):
         with self.assertRaises(SystemExit):
@@ -145,6 +191,28 @@ class TestCLIParsing(unittest.TestCase):
                 handle.write("MDM2\t1\t9606.ENSP00000258149\tE3 ubiquitin-protein ligase Mdm2\n")
             self.assertEqual(resolve_identifiers([f"@{path}"]), ["TP53", "MDM2"])
 
+    def test_resolve_identifiers_from_echo_query_zero_tsv(self):
+        """Chaining `map --echo_query 0` extracts stringId instead of queryIndex integers."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "mapped_no_echo.tsv")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("queryIndex\tstringId\tncbiTaxonId\ttaxonName\tpreferredName\n")
+                handle.write("0\t9606.ENSP00000269305\t9606\tHomo sapiens\tTP53\n")
+                handle.write("1\t9606.ENSP00000258149\t9606\tHomo sapiens\tMDM2\n")
+            self.assertEqual(
+                resolve_identifiers([f"@{path}"]),
+                ["9606.ENSP00000269305", "9606.ENSP00000258149"],
+            )
+
+    def test_resolve_identifiers_handles_utf8_bom(self):
+        """UTF-8 BOM before a STRING header must not corrupt header detection."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bom_mapped.tsv")
+            with open(path, "w", encoding="utf-8-sig") as handle:
+                handle.write("queryItem\tqueryIndex\tstringId\n")
+                handle.write("TP53\t0\t9606.ENSP00000269305\n")
+            self.assertEqual(resolve_identifiers([f"@{path}"]), ["TP53"])
+
     def test_resolve_identifiers_keeps_non_header_first_row(self):
         """A plain list whose first entry is not a STRING header keeps every line."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -163,7 +231,11 @@ class TestCLIErrorPaths(unittest.TestCase):
     """Offline error paths: these must fail loudly without touching the network."""
 
     def test_missing_identifier_file_exits_nonzero(self):
-        proc = run_cli("map", "-i", "@sample_data/nonexistent_genes.txt", "-s", "9606", "-o", "results/should_not_exist.tsv")
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_cli(
+                "map", "-i", "@sample_data/nonexistent_genes.txt", "-s", "9606",
+                "-o", os.path.join(tmp, "should_not_exist.tsv"),
+            )
         self.assertEqual(proc.returncode, 1)
         self.assertIn("Identifier file not found", proc.stderr)
 
@@ -186,23 +258,131 @@ class TestCLIErrorPaths(unittest.TestCase):
             ranked = os.path.join(tmp, "ranked.tsv")
             with open(ranked, "w", encoding="utf-8") as handle:
                 handle.write("TP53\t1.0\n")
-            env_key = os.environ.pop("STRING_API_KEY", None)
-            try:
-                proc = run_cli(
-                    "valuesranks-submit", "--input_file", ranked, "-s", "9606",
-                    "-o", os.path.join(tmp, "job.json"),
-                )
-            finally:
-                if env_key is not None:
-                    os.environ["STRING_API_KEY"] = env_key
+            env = {k: v for k, v in os.environ.items() if k != "STRING_API_KEY"}
+            proc = run_cli(
+                "valuesranks-submit", "--input_file", ranked, "-s", "9606",
+                "-o", os.path.join(tmp, "job.json"),
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("No API key supplied", proc.stderr)
+
+    def test_valuesranks_submit_rejects_whitespace_api_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ranked = os.path.join(tmp, "ranked.tsv")
+            with open(ranked, "w", encoding="utf-8") as handle:
+                handle.write("TP53\t1.0\n")
+            proc = run_cli(
+                "valuesranks-submit", "--input_file", ranked, "-s", "9606",
+                "--api_key", "   ", "-o", os.path.join(tmp, "job.json"),
+            )
             self.assertEqual(proc.returncode, 2)
             self.assertIn("No API key supplied", proc.stderr)
 
     def test_diagnostics_go_to_stderr_not_stdout(self):
         """stdout stays machine-consumable; diagnostics are logged to stderr."""
-        proc = run_cli("map", "-i", "@sample_data/nonexistent_genes.txt", "-s", "9606", "-o", "results/test_diagnostic.tsv")
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_cli(
+                "map", "-i", "@sample_data/nonexistent_genes.txt", "-s", "9606",
+                "-o", os.path.join(tmp, "test_diagnostic.tsv"),
+            )
         self.assertEqual(proc.stdout.strip(), "")
         self.assertIn("ERROR", proc.stderr)
+
+    def test_invalid_env_log_level_fails_closed(self):
+        for bad_level in ("INVALID", "BASIC_FORMAT", ""):
+            with self.subTest(level=bad_level):
+                env = dict(os.environ, STRING_CLI_LOG_LEVEL=bad_level)
+                proc = run_cli("species", "--query", "human", env=env)
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn("Invalid log level", proc.stderr)
+
+    def test_lowercase_env_log_level_is_accepted(self):
+        env = dict(os.environ, STRING_CLI_LOG_LEVEL="debug")
+        proc = run_cli("species", "--query", "human", env=env)
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("9606", proc.stdout)
+
+    def test_cp1252_console_encoding_does_not_crash(self):
+        env = dict(os.environ, PYTHONIOENCODING="cp1252")
+        proc = run_cli("species", "--query", "\u03b1-tubulin", env=env)
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("No built-in match", proc.stdout)
+
+    def test_emit_handles_strict_cp1252_stream(self):
+        buf = io.BytesIO()
+        wrapper = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
+        orig_stdout = sys.stdout
+        sys.stdout = wrapper
+        try:
+            emit("Protein \u03b1-tubulin \u2192 ok")
+            wrapper.flush()
+        finally:
+            sys.stdout = orig_stdout
+        decoded = buf.getvalue().decode("cp1252")
+        self.assertIn("tubulin", decoded)
+        self.assertIn("ok", decoded)
+
+    def test_valuesranks_success_fails_closed_without_corrupting_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "results.tsv")
+            # Missing download_url must exit 1 and NOT write JSON to out.
+            with self.assertRaises(SystemExit) as ctx:
+                _handle_valuesranks_success({"status": "success"}, out, timeout=30.0)
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertFalse(os.path.exists(out))
+
+            # Rejected/unreachable download_url must exit 1 and NOT write JSON to out.
+            with self.assertRaises(SystemExit) as ctx:
+                _handle_valuesranks_success(
+                    {"status": "success", "download_url": "http://evil.example/payload.tsv"},
+                    out,
+                    timeout=30.0,
+                )
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertFalse(os.path.exists(out))
+
+            # Exhausted timeout budget must exit 1 without touching out.
+            with self.assertRaises(SystemExit) as ctx:
+                _handle_valuesranks_success(
+                    {"status": "success", "download_url": "https://version-12-0.string-db.org/api/tsv/test"},
+                    out,
+                    timeout=0.0,
+                )
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertFalse(os.path.exists(out))
+
+    def test_fetch_absolute_text_rejects_disallowed_urls_and_timeouts(self):
+        bad_urls = [
+            "file:///etc/passwd",
+            "http://string-db.org/api/tsv/version",
+            "https://evil.example/api/tsv/version",
+            "https://string-db.org.evil.example/api/tsv/version",
+            "https://user:pass@string-db.org/api/tsv/version",
+        ]
+        for url in bad_urls:
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                fetch_absolute_text(url, timeout=5.0)
+        for bad_timeout in (0, -1.0, float("nan"), float("inf")):
+            with self.subTest(timeout=bad_timeout), self.assertRaises(ValueError):
+                fetch_absolute_text("https://string-db.org/api/tsv/version", timeout=bad_timeout)
+
+    def test_pyproject_setuptools_packaging_config(self):
+        pyproject_path = os.path.join(REPO_ROOT, "pyproject.toml")
+        with open(pyproject_path, "rb") as handle:
+            data = tomllib.load(handle)
+        self.assertEqual(data["build-system"]["build-backend"], "setuptools.build_meta")
+        setuptools_cfg = data["tool"]["setuptools"]
+        pkg_dir = setuptools_cfg["package-dir"][""]
+        modules = setuptools_cfg["py-modules"]
+        self.assertIn("string_cli", modules)
+        self.assertIn("dashboard_builder", modules)
+        for mod in modules:
+            self.assertTrue(
+                os.path.isfile(os.path.join(REPO_ROOT, pkg_dir, f"{mod}.py")),
+                f"Configured module {mod}.py missing under {pkg_dir}",
+            )
+        self.assertEqual(data["project"]["scripts"]["string-cli"], "string_cli:main")
 
 
 if __name__ == "__main__":

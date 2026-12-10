@@ -25,10 +25,19 @@ if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
 
-def run_cli(*args, check: bool = False, timeout: int = 300) -> subprocess.CompletedProcess:
+def run_cli(*args, check: bool = False, timeout: int = 300, env=None) -> subprocess.CompletedProcess:
     """Run the real CLI in a subprocess and return the completed process."""
     command = [sys.executable, CLI_PATH, *[str(arg) for arg in args]]
-    proc = subprocess.run(command, capture_output=True, text=True, timeout=timeout, cwd=REPO_ROOT)
+    proc = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        cwd=REPO_ROOT,
+        env=env,
+    )
     if check and proc.returncode != 0:
         raise AssertionError(
             f"CLI command failed ({proc.returncode}): {' '.join(command)}\n"
@@ -70,17 +79,43 @@ def uniprot_api_reachable() -> bool:
     return _reachable("https://rest.uniprot.org/uniprotkb/P04637?fields=accession&format=json")
 
 
-live_string = unittest.skipUnless(
-    string_api_reachable(), "STRING API unreachable or RUN_LIVE_TESTS=0"
+def _skip_unless_lazy(predicate, reason: str):
+    """Skip a TestCase class or test method lazily at execution time (not import time)."""
+    def decorator(obj):
+        if isinstance(obj, type) and issubclass(obj, unittest.TestCase):
+            orig_setup_class = obj.setUpClass.__func__
+
+            @classmethod
+            def _gated_setup_class(cls):
+                if not predicate():
+                    raise unittest.SkipTest(reason)
+                orig_setup_class(cls)
+
+            obj.setUpClass = _gated_setup_class
+            return obj
+
+        @functools.wraps(obj)
+        def wrapper(*args, **kwargs):
+            if not predicate():
+                raise unittest.SkipTest(reason)
+            return obj(*args, **kwargs)
+
+        return wrapper
+
+    return decorator
+
+
+live_string = _skip_unless_lazy(
+    string_api_reachable, "STRING API unreachable or RUN_LIVE_TESTS=0"
 )
-live_uniprot = unittest.skipUnless(
-    uniprot_api_reachable(), "UniProt API unreachable or RUN_LIVE_TESTS=0"
+live_uniprot = _skip_unless_lazy(
+    uniprot_api_reachable, "UniProt API unreachable or RUN_LIVE_TESTS=0"
 )
 #: The asynchronous Values/Ranks job is the slowest live test (a real STRING job
 #: typically completes in 1-2 minutes, but the queue can be much slower). It runs
 #: with the rest of the live suite by default; export RUN_LIVE_VALUESRANKS=0 to
 #: skip it when STRING's queue is backed up.
-slow_async = unittest.skipUnless(
-    string_api_reachable() and os.getenv("RUN_LIVE_VALUESRANKS", "1") == "1",
+slow_async = _skip_unless_lazy(
+    lambda: string_api_reachable() and os.getenv("RUN_LIVE_VALUESRANKS", "1") == "1",
     "STRING API unreachable, RUN_LIVE_TESTS=0, or RUN_LIVE_VALUESRANKS=0",
 )

@@ -25,6 +25,7 @@ import csv
 import html
 import json
 import logging
+import math
 import os
 import urllib.error
 import urllib.parse
@@ -39,6 +40,8 @@ ALPHAFOLD_API_URL = "https://alphafold.ebi.ac.uk/api/prediction/{accession}"
 RCSB_DOWNLOAD_URL = "https://files.rcsb.org/download/{pdb_id}.pdb"
 USER_AGENT = "science-skills-string-dashboard/1.0"
 
+_ALLOWED_HOST_SUFFIXES = ("uniprot.org", "ebi.ac.uk", "rcsb.org")
+
 DEFAULT_TIMEOUT = 10.0
 MAX_DOMAINS_PER_PROTEIN = 8
 
@@ -52,11 +55,63 @@ DOMAIN_PALETTE = [
 _NOISY_REGION_PREFIXES = ("Interaction with", "Disordered", "Necessary for", "Required for", "Sufficient for")
 
 
+def _validate_timeout(timeout: float) -> float:
+    """Validate that a network timeout is a positive finite number."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"Invalid positive finite timeout required, got {timeout!r}")
+    return float(timeout)
+
+
+def _validate_https_url(url: str) -> str:
+    """Allow only HTTPS URLs targeting approved bioinformatic hosts (blocks file:// and SSRF)."""
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if parsed.scheme != "https" or not host or parsed.username or parsed.password:
+        raise ValueError(f"Refusing non-HTTPS or malformed URL: {url}")
+    if not any(host == suffix or host.endswith(f".{suffix}") for suffix in _ALLOWED_HOST_SUFFIXES):
+        raise ValueError(f"Refusing URL outside approved bioinformatic hosts: {url}")
+    return url
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validate every HTTP redirect target against the HTTPS/host allowlist."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        try:
+            _validate_https_url(resolved)
+        except ValueError as exc:
+            raise urllib.error.URLError(f"Refusing redirect: {exc}") from exc
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _build_https_opener() -> urllib.request.OpenerDirector:
+    """Build an opener supporting only HTTPS (no file://, ftp://, or plaintext http://)."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.HTTPSHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        _SafeRedirectHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+_HTTPS_OPENER = _build_https_opener()
+
+
 def _http_get(url: str, timeout: float) -> Optional[bytes]:
-    """Perform a GET request, returning ``None`` (and logging) on any failure."""
+    """Perform an HTTPS GET to an approved host, returning ``None`` on failure."""
+    timeout = _validate_timeout(timeout)
+    try:
+        _validate_https_url(url)
+    except ValueError as exc:
+        LOGGER.warning("%s", exc)
+        return None
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _HTTPS_OPENER.open(request, timeout=timeout) as response:
             return response.read()
     except urllib.error.HTTPError as exc:
         LOGGER.debug("HTTP %s from %s", exc.code, url)
@@ -91,15 +146,31 @@ def _uniprot_query(preferred_name: str, string_id: str, taxon_id: str) -> str:
 
 def _extract_domains(entry: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Convert UniProt feature records into domain-track segments."""
-    features = entry.get("features") or []
+    raw_features = entry.get("features")
+    features = raw_features if isinstance(raw_features, list) else []
     typed: List[Dict[str, Any]] = []
     for feature in features:
+        if not isinstance(feature, dict):
+            continue
         ftype = feature.get("type", "")
-        description = (feature.get("description") or ftype or "").strip()
-        location = feature.get("location") or {}
-        start = (location.get("start") or {}).get("value")
-        end = (location.get("end") or {}).get("value")
-        if not isinstance(start, int) or not isinstance(end, int) or end < start:
+        if not isinstance(ftype, str):
+            ftype = ""
+        raw_desc = feature.get("description")
+        description = (raw_desc if isinstance(raw_desc, str) and raw_desc else ftype).strip()
+        location = feature.get("location")
+        if not isinstance(location, dict):
+            continue
+        start_obj = location.get("start")
+        end_obj = location.get("end")
+        start = start_obj.get("value") if isinstance(start_obj, dict) else None
+        end = end_obj.get("value") if isinstance(end_obj, dict) else None
+        if (
+            isinstance(start, bool)
+            or isinstance(end, bool)
+            or not isinstance(start, int)
+            or not isinstance(end, int)
+            or end < start
+        ):
             continue
         typed.append({"type": ftype, "name": description or ftype, "start": start, "end": end})
 
@@ -148,25 +219,73 @@ def resolve_protein_annotation(
         f"&fields={UNIPROT_FIELDS}&format=json&size=1"
     )
     payload = _http_get_json(url, timeout)
-    results = (payload or {}).get("results") or []
-    if not results:
+    results = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(results, list) or not results or not isinstance(results[0], dict):
         LOGGER.info("No UniProt entry resolved for %s (%s)", preferred_name or "?", string_id or "no STRING id")
         return empty
 
     entry = results[0]
+    raw_xrefs = entry.get("uniProtKBCrossReferences")
+    xrefs = raw_xrefs if isinstance(raw_xrefs, list) else []
     pdb_ids = [
-        xref.get("id")
-        for xref in entry.get("uniProtKBCrossReferences", [])
-        if xref.get("database") == "PDB" and xref.get("id")
+        xref["id"]
+        for xref in xrefs
+        if isinstance(xref, dict) and xref.get("database") == "PDB" and isinstance(xref.get("id"), str) and xref["id"]
     ]
     domain_list = _extract_domains(entry)
+    raw_acc = entry.get("primaryAccession")
+    seq_obj = entry.get("sequence")
+    raw_len = seq_obj.get("length", 0) if isinstance(seq_obj, dict) else 0
+    seq_len = raw_len if isinstance(raw_len, int) and not isinstance(raw_len, bool) and raw_len >= 0 else 0
     return {
-        "uniprot": entry.get("primaryAccession", ""),
+        "uniprot": raw_acc if isinstance(raw_acc, str) else "",
         "pdb": pdb_ids[0] if pdb_ids else "",
-        "length": (entry.get("sequence") or {}).get("length", 0) or 0,
+        "length": seq_len,
         "domain_list": domain_list,
         "domains": ", ".join(f"{d['name']} ({d['start']}-{d['end']})" for d in domain_list),
     }
+
+
+def _safe_finite_float(value: Any, default: float = 0.0) -> float:
+    """Convert ``value`` to a finite float, returning ``default`` if invalid or non-finite."""
+    if value is None or value == "" or isinstance(value, bool):
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    """Convert ``value`` to an int, returning ``default`` if invalid."""
+    if value is None or value == "" or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _sanitize_metric(value: Any, default: Any = "N/A") -> Any:
+    """Ensure a PPI summary metric is JSON-safe (no NaN/Infinity or None)."""
+    if value is None or value == "":
+        return default
+    if isinstance(value, float) and not math.isfinite(value):
+        return default
+    return value
+
+
+def _serialize_js_json(data: Any) -> str:
+    """Serialize JSON safely for embedding inside an HTML ``<script>`` block."""
+    return (
+        json.dumps(data, allow_nan=False)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def parse_tsv(filepath: str) -> Tuple[List[str], List[Dict[str, str]]]:
@@ -174,8 +293,8 @@ def parse_tsv(filepath: str) -> Tuple[List[str], List[Dict[str, str]]]:
     if not filepath or not os.path.isfile(filepath):
         return [], []
     rows = []
-    with open(filepath, "r", encoding="utf-8") as f:
-        reader = csv.reader(f, delimiter="\t")
+    with open(filepath, "r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE)
         header = None
         for r in reader:
             if not r or (r[0].startswith("#") and header is None):
@@ -191,18 +310,47 @@ def parse_tsv(filepath: str) -> Tuple[List[str], List[Dict[str, str]]]:
     return header or [], rows
 
 
+def parse_records(filepath: str) -> List[Dict[str, Any]]:
+    """Parse a STRING CLI TSV or JSON output file into a list of row dicts."""
+    if not filepath or not os.path.isfile(filepath):
+        return []
+    with open(filepath, "r", encoding="utf-8-sig", newline="") as f:
+        content = f.read()
+    stripped = content.lstrip()
+    if not stripped:
+        return []
+    if stripped.startswith("[") or stripped.startswith("{"):
+        data = json.loads(stripped)
+        if isinstance(data, list):
+            if any(not isinstance(row, dict) for row in data):
+                raise ValueError(f"Expected list of JSON objects in {filepath}")
+            return data
+        if isinstance(data, dict):
+            return [data]
+        raise ValueError(f"Expected JSON object or list in {filepath}")
+    _, rows = parse_tsv(filepath)
+    return rows
+
+
 def parse_ppi_stats(filepath: str) -> Dict[str, Any]:
-    """Parse PPI enrichment stats from TSV or JSON."""
+    """Parse PPI enrichment stats from TSV or JSON (failing loudly on malformed JSON)."""
     if not filepath or not os.path.isfile(filepath):
         return {}
-    with open(filepath, "r", encoding="utf-8") as f:
+    with open(filepath, "r", encoding="utf-8-sig", newline="") as f:
         content = f.read().strip()
+    if not content:
+        return {}
     if content.startswith("{") or content.startswith("["):
-        try:
-            data = json.loads(content)
-            return data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else {})
-        except Exception:
-            pass
+        data = json.loads(content)
+        if isinstance(data, list):
+            if not data:
+                return {}
+            if not isinstance(data[0], dict):
+                raise ValueError(f"Expected JSON object in {filepath}")
+            return data[0]
+        if isinstance(data, dict):
+            return data
+        raise ValueError(f"Expected JSON object or list in {filepath}")
     _, rows = parse_tsv(filepath)
     return rows[0] if rows else {}
 
@@ -210,12 +358,24 @@ def parse_ppi_stats(filepath: str) -> Dict[str, Any]:
 def parse_pdb_ca_atoms(pdb_text: str) -> List[List[Any]]:
     """Extract centered Alpha-Carbon records ``[x, y, z, bfactor, res_name, res_num]``.
 
-    Pure function over PDB text so it can be unit-tested against real downloaded
-    structures without any network access.
+    Keeps the first ``MODEL``, primary alternate conformation (``' '`` or ``'A'``),
+    and first protein chain so homomultimers/NMR ensembles do not draw spurious
+    cross-chain bonds.
     """
     ca_residues: List[List[Any]] = []
+    target_chain: Optional[str] = None
     for line in pdb_text.splitlines():
+        if line.startswith("ENDMDL") and ca_residues:
+            break
         if line.startswith("ATOM") and line[12:16].strip() == "CA":
+            alt_loc = line[16:17]
+            if alt_loc not in (" ", "A", ""):
+                continue
+            chain_id = line[21:22]
+            if target_chain is None:
+                target_chain = chain_id
+            elif chain_id != target_chain:
+                continue
             try:
                 res_name = line[17:20].strip()
                 res_num = int(line[22:26].strip())
@@ -224,6 +384,8 @@ def parse_pdb_ca_atoms(pdb_text: str) -> List[List[Any]]:
                 z = float(line[46:54].strip())
                 b = float(line[60:66].strip()) if len(line) >= 66 else 0.0
             except ValueError:
+                continue
+            if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z) and math.isfinite(b)):
                 continue
             ca_residues.append([round(x, 2), round(y, 2), round(z, 2), round(b, 1), res_name, res_num])
 
@@ -253,16 +415,20 @@ def fetch_structure_coords(
     logged rather than silently swallowed, so an outage is distinguishable from a
     protein that genuinely has no structure.
     """
+    timeout = _validate_timeout(timeout)
     if not uniprot_acc and not pdb_fallback:
         return [], ""
 
     if uniprot_acc:
-        metadata = _http_get_json(ALPHAFOLD_API_URL.format(accession=uniprot_acc), timeout)
+        quoted_acc = urllib.parse.quote(uniprot_acc, safe="")
+        metadata = _http_get_json(ALPHAFOLD_API_URL.format(accession=quoted_acc), timeout)
         pdb_url = ""
-        if isinstance(metadata, list) and metadata:
-            pdb_url = metadata[0].get("pdbUrl", "")
+        if isinstance(metadata, list) and metadata and isinstance(metadata[0], dict):
+            raw_url = metadata[0].get("pdbUrl", "")
+            pdb_url = raw_url if isinstance(raw_url, str) else ""
         elif isinstance(metadata, dict):
-            pdb_url = metadata.get("pdbUrl", "")
+            raw_url = metadata.get("pdbUrl", "")
+            pdb_url = raw_url if isinstance(raw_url, str) else ""
         if pdb_url:
             payload = _http_get(pdb_url, timeout)
             if payload is not None:
@@ -273,7 +439,8 @@ def fetch_structure_coords(
         LOGGER.info("No AlphaFold model retrieved for %s", uniprot_acc)
 
     if pdb_fallback:
-        payload = _http_get(RCSB_DOWNLOAD_URL.format(pdb_id=pdb_fallback), timeout)
+        quoted_pdb = urllib.parse.quote(pdb_fallback, safe="")
+        payload = _http_get(RCSB_DOWNLOAD_URL.format(pdb_id=quoted_pdb), timeout)
         if payload is not None:
             residues = parse_pdb_ca_atoms(payload.decode("utf-8", errors="replace"))
             if residues:
@@ -284,14 +451,60 @@ def fetch_structure_coords(
     return [], ""
 
 
+def _format_species_label(proteins: List[Dict[str, Any]]) -> str:
+    """Derive a truthful organism label from the loaded proteins."""
+    taxa = []
+    seen = set()
+    for p in proteins:
+        name = str(p.get("taxonName") or "").strip()
+        tid = str(p.get("ncbiTaxonId") or "").strip()
+        if not name and not tid:
+            continue
+        key = (name, tid)
+        if key not in seen:
+            seen.add(key)
+            taxa.append(key)
+    if not taxa:
+        return "Species unspecified"
+    if len(taxa) > 1:
+        return f"{len(taxa)} organisms"
+    name, tid = taxa[0]
+    if name and tid:
+        return f"{name} (NCBI: {tid})"
+    return name or f"NCBI Taxon: {tid}"
+
+
+def _format_ppi_significance(ppi_pval: Any) -> Tuple[str, str]:
+    """Return ``(color, subtext)`` derived from the actual PPI enrichment p-value."""
+    try:
+        if isinstance(ppi_pval, bool):
+            raise ValueError("bool is not a p-value")
+        val = float(ppi_pval)
+        if not math.isfinite(val):
+            raise ValueError("non-finite p-value")
+    except (TypeError, ValueError):
+        return "var(--text-muted)", "PPI enrichment not provided"
+    if val <= 0.05:
+        return "#10b981", "Significant network connectivity (p \u2264 0.05)"
+    return "var(--text-secondary)", "Not statistically significant (p > 0.05)"
+
+
+def _format_enrichment_subtext(enrichment_data: List[Dict[str, Any]]) -> str:
+    """Return an accurate FDR summary for the loaded enrichment terms."""
+    if not enrichment_data:
+        return "No enrichment terms loaded"
+    max_fdr = max(item["fdr"] for item in enrichment_data)
+    if max_fdr < 0.001:
+        return f"Max FDR: {max_fdr:.2e}"
+    return f"Max FDR: {max_fdr:.4f}"
+
+
 def build_dashboard_html(
     title: str = "STRING Database Analysis Dashboard",
     map_file: Optional[str] = None,
     network_file: Optional[str] = None,
     ppi_file: Optional[str] = None,
     enrichment_file: Optional[str] = None,
-    svg_file: Optional[str] = None,
-    ranked_file: Optional[str] = None,
     fetch_structures: bool = True,
     structure_timeout: float = DEFAULT_TIMEOUT,
 ) -> str:
@@ -302,12 +515,12 @@ def build_dashboard_html(
       map_file / network_file / ppi_file / enrichment_file: TSV or JSON files produced
         by ``string_cli.py``. Every metric, node, edge and pathway shown in the output
         comes from these files.
-      svg_file / ranked_file: Optional supplementary inputs.
       fetch_structures: When True, resolve UniProt annotations and download AlphaFold /
         RCSB coordinates for each mapped protein. Set to False for deterministic,
         fully offline builds - the viewer then shows an explicit empty state.
       structure_timeout: Per-request timeout (seconds) for the external lookups.
     """
+    structure_timeout = _validate_timeout(structure_timeout)
 
     annotation_cache: Dict[str, Dict[str, Any]] = {}
     structures: Dict[str, List[List[Any]]] = {}
@@ -339,23 +552,24 @@ def build_dashboard_html(
                 structure_sources[preferred_name] = source
         return info
 
-    # 1. Parse Mapping Data
-    _, mapped_rows = parse_tsv(map_file) if map_file else ([], [])
+    # 1. Parse Mapping Data (TSV or JSON)
+    mapped_rows = parse_records(map_file) if map_file else []
     proteins = []
 
     for r in mapped_rows:
-        pname = r.get("preferredName", r.get("queryItem", "")) or r.get("queryItem", "")
-        string_id = r.get("stringId", "")
-        taxon = r.get("ncbiTaxonId", "")
+        query_item = str(r.get("queryItem") or "")
+        pname = str(r.get("preferredName") or query_item)
+        string_id = str(r.get("stringId") or "")
+        taxon = str(r.get("ncbiTaxonId") if r.get("ncbiTaxonId") is not None else "")
         info = annotate(pname, string_id, taxon)
 
         proteins.append({
-            "queryItem": r.get("queryItem", pname),
+            "queryItem": query_item or pname,
             "preferredName": pname,
-            "stringId": string_id or "",
-            "annotation": r.get("annotation", ""),
+            "stringId": string_id,
+            "annotation": str(r.get("annotation") or ""),
             "ncbiTaxonId": taxon,
-            "taxonName": r.get("taxonName", ""),
+            "taxonName": str(r.get("taxonName") or ""),
             "uniprotId": info.get("uniprot", ""),
             "pdbId": info.get("pdb", ""),
             "domains": info.get("domains", ""),
@@ -364,30 +578,26 @@ def build_dashboard_html(
             "structureSource": structure_sources.get(pname, ""),
         })
 
-    # 2. Parse PPI Stats
+    # 2. Parse PPI Stats (TSV or JSON)
     ppi_data = parse_ppi_stats(ppi_file) if ppi_file else {}
-    nodes_count = ppi_data.get("number_of_nodes", len(proteins))
-    edges_count = ppi_data.get("number_of_edges", "N/A")
-    exp_edges = ppi_data.get("expected_number_of_edges", "N/A")
-    avg_degree = ppi_data.get("average_node_degree", "N/A")
-    ppi_pval = ppi_data.get("p_value", "N/A")
+    nodes_count = _sanitize_metric(ppi_data.get("number_of_nodes"), len(proteins))
+    edges_count = _sanitize_metric(ppi_data.get("number_of_edges"), "N/A")
+    exp_edges = _sanitize_metric(ppi_data.get("expected_number_of_edges"), "N/A")
+    avg_degree = _sanitize_metric(ppi_data.get("average_node_degree"), "N/A")
+    ppi_pval = _sanitize_metric(ppi_data.get("p_value"), "N/A")
 
-    # 3. Parse Network Edges
-    _, net_rows = parse_tsv(network_file) if network_file else ([], [])
+    # 3. Parse Network Edges (TSV or JSON)
+    net_rows = parse_records(network_file) if network_file else []
     edges = []
     for r in net_rows:
-        try:
-            score_val = float(r.get("score", 0.0) or 0.0)
-        except ValueError:
-            score_val = 0.0
         edges.append({
-            "source": r.get("preferredName_A", r.get("stringId_A", "")),
-            "target": r.get("preferredName_B", r.get("stringId_B", "")),
-            "score": score_val,
-            "escore": float(r.get("escore", 0.0) or 0.0),
-            "dscore": float(r.get("dscore", 0.0) or 0.0),
-            "tscore": float(r.get("tscore", 0.0) or 0.0),
-            "ascore": float(r.get("ascore", 0.0) or 0.0),
+            "source": str(r.get("preferredName_A") or r.get("stringId_A") or ""),
+            "target": str(r.get("preferredName_B") or r.get("stringId_B") or ""),
+            "score": _safe_finite_float(r.get("score"), 0.0),
+            "escore": _safe_finite_float(r.get("escore"), 0.0),
+            "dscore": _safe_finite_float(r.get("dscore"), 0.0),
+            "tscore": _safe_finite_float(r.get("tscore"), 0.0),
+            "ascore": _safe_finite_float(r.get("ascore"), 0.0),
         })
 
     # Derive nodes from the network when no mapping file was supplied
@@ -412,38 +622,43 @@ def build_dashboard_html(
                         "seqLength": info.get("length", 0),
                         "structureSource": structure_sources.get(n, ""),
                     })
+        if "number_of_nodes" not in ppi_data:
+            nodes_count = len(proteins)
 
-    # 4. Parse Functional Enrichment
-    _, enrich_rows = parse_tsv(enrichment_file) if enrichment_file else ([], [])
+    # 4. Parse Functional Enrichment (TSV or JSON)
+    enrich_rows = parse_records(enrichment_file) if enrichment_file else []
     enrichment_data = []
     categories_set = set()
     for r in enrich_rows:
-        cat = r.get("category", "General")
+        cat = str(r.get("category") or "General")
         categories_set.add(cat)
-        try:
-            fdr_num = float(r.get("fdr", 1.0))
-        except ValueError:
-            fdr_num = 1.0
-        try:
-            pval_num = float(r.get("p_value", 1.0))
-        except ValueError:
-            pval_num = 1.0
-        try:
-            gcount_num = int(r.get("number_of_genes", 0))
-        except ValueError:
-            gcount_num = 0
+        fdr_num = _safe_finite_float(r.get("fdr"), 1.0)
+        pval_num = _safe_finite_float(r.get("p_value"), 1.0)
+        gcount_num = _safe_int(r.get("number_of_genes"), 0)
+
+        # Prefer preferredNames so cross-highlighting matches node preferredName even
+        # when enrichment was queried with STRING or UniProt IDs.
+        raw_genes = r.get("preferredNames") or r.get("inputGenes") or ""
+        if isinstance(raw_genes, list):
+            genes_str = ",".join(str(g) for g in raw_genes)
+        else:
+            genes_str = str(raw_genes)
 
         enrichment_data.append({
             "category": cat,
-            "term": r.get("term", ""),
-            "description": r.get("description", ""),
+            "term": str(r.get("term") or ""),
+            "description": str(r.get("description") or ""),
             "fdr": fdr_num,
             "p_value": pval_num,
             "geneCount": gcount_num,
-            "inputGenes": r.get("inputGenes", r.get("preferredNames", "")),
+            "inputGenes": genes_str,
         })
 
     enrichment_data.sort(key=lambda x: x["fdr"])
+
+    species_label = _format_species_label(proteins)
+    ppi_pval_color, ppi_subtext = _format_ppi_significance(ppi_pval)
+    enrichment_subtext = _format_enrichment_subtext(enrichment_data)
 
     # Prepare JSON payload
     app_data = {
@@ -469,7 +684,7 @@ def build_dashboard_html(
         len(enrichment_data),
         len(structures),
     )
-    data_json = json.dumps(app_data)
+    data_json = _serialize_js_json(app_data)
 
 
     return f"""<!DOCTYPE html>
@@ -1123,28 +1338,28 @@ def build_dashboard_html(
   <section class="metrics-grid">
     <div class="metric-card">
       <div class="metric-label">Mapped Proteins</div>
-      <div class="metric-value" id="valNodes">{nodes_count}</div>
-      <div class="metric-subtext">Homo sapiens (NCBI: 9606)</div>
+      <div class="metric-value" id="valNodes">{html.escape(str(nodes_count))}</div>
+      <div class="metric-subtext">{html.escape(species_label)}</div>
     </div>
     <div class="metric-card">
       <div class="metric-label">Total Interactions</div>
-      <div class="metric-value" id="valEdges">{edges_count}</div>
-      <div class="metric-subtext">Expected: {exp_edges}</div>
+      <div class="metric-value" id="valEdges">{html.escape(str(edges_count))}</div>
+      <div class="metric-subtext">Expected: {html.escape(str(exp_edges))}</div>
     </div>
     <div class="metric-card">
       <div class="metric-label">Average Node Degree</div>
-      <div class="metric-value" id="valDegree">{avg_degree}</div>
+      <div class="metric-value" id="valDegree">{html.escape(str(avg_degree))}</div>
       <div class="metric-subtext">Interactions per protein</div>
     </div>
     <div class="metric-card">
       <div class="metric-label">PPI Enrichment p-value</div>
-      <div class="metric-value" id="valPval" style="color: #10b981;">{ppi_pval}</div>
-      <div class="metric-subtext">Significant network connectivity</div>
+      <div class="metric-value" id="valPval" style="color: {ppi_pval_color};">{html.escape(str(ppi_pval))}</div>
+      <div class="metric-subtext">{html.escape(ppi_subtext)}</div>
     </div>
     <div class="metric-card">
       <div class="metric-label">Enriched Pathways</div>
       <div class="metric-value" id="valPathways">{len(enrichment_data)}</div>
-      <div class="metric-subtext">FDR &le; 0.05</div>
+      <div class="metric-subtext">{html.escape(enrichment_subtext)}</div>
     </div>
   </section>
 
@@ -1178,7 +1393,7 @@ def build_dashboard_html(
             <input type="range" id="scoreSlider" min="0.40" max="0.99" step="0.05" value="0.40">
             <span id="scoreDisplay">0.40</span>
           </div>
-          <div id="activeCountsDisplay" style="color:var(--text-secondary);">Showing {edges_count} edges</div>
+          <div id="activeCountsDisplay" style="color:var(--text-secondary);">Showing {html.escape(str(edges_count))} edges</div>
         </div>
       </div>
     </div>
@@ -1513,15 +1728,24 @@ def build_dashboard_html(
   }}
 
   btnExportCSV.addEventListener('click', () => {{
-    let csvStr = "Category\\tTerm\\tDescription\\tFDR\\tp_value\\tGeneCount\\tInputGenes\\n";
+    const csvCell = (val) => `"${{String(val ?? '').replace(/"/g, '""')}}"`;
+    const lines = ["Category,Term,Description,FDR,p_value,GeneCount,InputGenes"];
     filteredEnrichment.forEach(r => {{
-      csvStr += `"${{r.category}}"\\t"${{r.term}}"\\t"${{r.description}}"\\t${{r.fdr}}\\t${{r.p_value}}\\t${{r.geneCount}}\\t"${{r.inputGenes}}"\\n`;
+      lines.push([
+        csvCell(r.category),
+        csvCell(r.term),
+        csvCell(r.description),
+        r.fdr,
+        r.p_value,
+        r.geneCount,
+        csvCell(r.inputGenes),
+      ].join(','));
     }});
-    const blob = new Blob([csvStr], {{ type: 'text/tab-separated-values' }});
+    const blob = new Blob([lines.join('\\n') + '\\n'], {{ type: 'text/csv;charset=utf-8' }});
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'functional_enrichment.tsv';
+    a.download = 'functional_enrichment.csv';
     a.click();
     URL.revokeObjectURL(url);
   }});
@@ -2058,12 +2282,7 @@ def build_dashboard_html(
     }}
 
     // Auto-fit bounding scale
-    let maxDist = 0;
-    activeResidues.forEach(r => {{
-      const d = Math.sqrt(r[0]*r[0] + r[1]*r[1] + r[2]*r[2]);
-      if (d > maxDist) maxDist = d;
-    }});
-    const baseScale = Math.min(width, height) / (maxDist * 2.35 || 110);
+    const baseScale = getMolBaseScale(width, height);
 
     // Project all residues
     const projected = activeResidues.map(r => {{
@@ -2207,6 +2426,15 @@ def build_dashboard_html(
   molStyleSelect.addEventListener('change', () => {{}});
   molColorSelect.addEventListener('change', () => {{}});
 
+  function getMolBaseScale(width, height) {{
+    let maxDist = 0;
+    activeResidues.forEach(r => {{
+      const d = Math.sqrt(r[0]*r[0] + r[1]*r[1] + r[2]*r[2]);
+      if (d > maxDist) maxDist = d;
+    }});
+    return Math.min(width, height) / (maxDist * 2.35 || 110);
+  }}
+
   // Tooltip Residue Inspection
   mol3dCanvas.addEventListener('mousemove', (e) => {{
     const rect = mol3dCanvas.getBoundingClientRect();
@@ -2216,7 +2444,7 @@ def build_dashboard_html(
     let nearest = null;
     let minDist = 14;
 
-    const baseScale = Math.min(rect.width, rect.height) / 140;
+    const baseScale = getMolBaseScale(rect.width, rect.height);
     activeResidues.forEach(r => {{
       const proj = project3D(r[0], r[1], r[2], rect.width, rect.height, baseScale);
       const dist = Math.hypot(proj.x - mouseX, proj.y - mouseY);
@@ -2231,7 +2459,7 @@ def build_dashboard_html(
       molTooltip.style.left = `${{mouseX + 12}}px`;
       molTooltip.style.top = `${{mouseY + 12}}px`;
       const metricLabel = ((appData.structureSources || {{}})[(currentProtein || {{}}).preferredName] === 'alphafold') ? 'pLDDT' : 'B-factor';
-      molTooltip.innerHTML = `<strong>${{nearest[4]}} ${{nearest[5]}}</strong> (${{metricLabel}}: ${{nearest[3]}})`;
+      molTooltip.innerHTML = `<strong>${{escapeHtml(nearest[4])}} ${{escapeHtml(nearest[5])}}</strong> (${{escapeHtml(metricLabel)}}: ${{escapeHtml(nearest[3])}})`;
     }} else {{
       molTooltip.style.display = 'none';
     }}
@@ -2373,12 +2601,14 @@ def build_dashboard_html(
 
     // 2. Evidence Tab & Radar Polar Breakdown
     const evidenceBox = document.getElementById('evidenceContent');
-    const partnerEdges = appData.edges.filter(e => e.source === protein.preferredName || e.target === protein.preferredName);
+    const partnerEdges = appData.edges.filter(
+      e => e.score >= minConfidenceScore && (e.source === protein.preferredName || e.target === protein.preferredName)
+    );
     
     let edgesHtml = `
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <strong>Direct STRING Interacting Partners (${{partnerEdges.length}})</strong>
-        <span class="category-pill">${{protein.preferredName}} Ego-Network</span>
+        <span class="category-pill">${{escapeHtml(protein.preferredName)}} Ego-Network</span>
       </div>
     `;
 
@@ -2408,6 +2638,12 @@ def build_dashboard_html(
 
     // 3. Info Tab
     const infoBox = document.getElementById('infoContent');
+    const encStringId = escapeHtml(encodeURIComponent(protein.stringId || ''));
+    const encPrefName = escapeHtml(encodeURIComponent(protein.preferredName || ''));
+    const rcsbReq = escapeHtml(encodeURIComponent(JSON.stringify({{
+      query: {{ type: 'terminal', service: 'text', parameters: {{ value: protein.preferredName || '' }} }},
+      return_type: 'entry'
+    }})));
     infoBox.innerHTML = `
       <p><strong>STRING Protein ID:</strong> <code>${{escapeHtml(protein.stringId)}}</code></p>
       <p style="margin-top:0.35rem;"><strong>Query Item:</strong> ${{escapeHtml(protein.queryItem)}}</p>
@@ -2420,10 +2656,10 @@ def build_dashboard_html(
       <div style="margin-top:1.25rem;">
         <strong>External Bioinformatic Resources:</strong>
         <div style="display:flex;gap:0.75rem;margin-top:0.5rem;flex-wrap:wrap;">
-          <a href="https://string-db.org/network/${{protein.stringId}}" target="_blank" class="btn-export" style="text-decoration:none;font-size:0.8rem;">STRING DB &rarr;</a>
-          <a href="https://www.uniprot.org/uniprotkb?query=${{protein.preferredName}}" target="_blank" class="btn-export" style="text-decoration:none;font-size:0.8rem;">UniProt &rarr;</a>
-          <a href="https://alphafold.ebi.ac.uk/search/text/${{protein.preferredName}}" target="_blank" class="btn-export" style="text-decoration:none;font-size:0.8rem;">AlphaFold DB &rarr;</a>
-          <a href="https://www.rcsb.org/search?request=%7B%22query%22%3A%7B%22type%22%3A%22terminal%22%2C%22service%22%3A%22text%22%2C%22parameters%22%3A%7B%22value%22%3A%22${{protein.preferredName}}%22%7D%7D%2C%22return_type%22%3A%22entry%22%7D" target="_blank" class="btn-export" style="text-decoration:none;font-size:0.8rem;">RCSB PDB &rarr;</a>
+          <a href="https://string-db.org/network/${{encStringId}}" target="_blank" rel="noopener noreferrer" class="btn-export" style="text-decoration:none;font-size:0.8rem;">STRING DB &rarr;</a>
+          <a href="https://www.uniprot.org/uniprotkb?query=${{encPrefName}}" target="_blank" rel="noopener noreferrer" class="btn-export" style="text-decoration:none;font-size:0.8rem;">UniProt &rarr;</a>
+          <a href="https://alphafold.ebi.ac.uk/search/text/${{encPrefName}}" target="_blank" rel="noopener noreferrer" class="btn-export" style="text-decoration:none;font-size:0.8rem;">AlphaFold DB &rarr;</a>
+          <a href="https://www.rcsb.org/search?request=${{rcsbReq}}" target="_blank" rel="noopener noreferrer" class="btn-export" style="text-decoration:none;font-size:0.8rem;">RCSB PDB &rarr;</a>
         </div>
       </div>
     `;
@@ -2442,8 +2678,13 @@ def build_dashboard_html(
   }});
 
   function escapeHtml(str) {{
-    if (!str) return '';
-    return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    if (str === null || str === undefined) return '';
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }}
 
   // Initialize Application

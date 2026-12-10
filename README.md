@@ -441,7 +441,7 @@ The files in `results/` are build artifacts, not fixtures. Rebuild them from liv
 make regenerate-results
 ```
 
-CI runs this target so the committed dashboard is provably produced by the current code.
+Run this target whenever the CLI or dashboard changes so the committed dashboard is provably produced by the current code.
 
 ---
 

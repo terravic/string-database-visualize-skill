@@ -10,11 +10,16 @@ import os
 import re
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
 
 from dashboard_builder import (
+    _SafeRedirectHandler,
+    _http_get,
     build_dashboard_html,
     parse_pdb_ca_atoms,
     parse_ppi_stats,
+    parse_records,
     parse_tsv,
     resolve_protein_annotation,
 )
@@ -48,6 +53,21 @@ class TestPdbParsing(unittest.TestCase):
 
     def test_empty_input_returns_no_residues(self):
         self.assertEqual(parse_pdb_ca_atoms(""), [])
+
+    def test_filters_multimodel_multichain_and_altloc(self):
+        pdb = "\n".join([
+            "MODEL        1",
+            "ATOM      1  CA AMET A   1      10.000  10.000  10.000  0.60 90.00           C",
+            "ATOM      2  CA BMET A   1      15.000  10.000  10.000  0.40 85.00           C",
+            "ATOM      3  CA  GLY A   2      12.000  10.000  10.000  1.00 80.00           C",
+            "ATOM      4  CA  ALA B   1      50.000  50.000  50.000  1.00 70.00           C",
+            "ENDMDL",
+            "MODEL        2",
+            "ATOM      5  CA  LEU A   1      99.000  99.000  99.000  1.00 60.00           C",
+            "ENDMDL",
+        ])
+        residues = parse_pdb_ca_atoms(pdb)
+        self.assertEqual([(r[4], r[5]) for r in residues], [("MET", 1), ("GLY", 2)])
 
 
 class TestOfflineDashboard(unittest.TestCase):
@@ -129,6 +149,208 @@ class TestOfflineDashboard(unittest.TestCase):
         html = self.build(map_file=self.map_file, title="<script>alert(1)</script>")
         self.assertNotIn("<title><script>", html)
         self.assertIn("&lt;script&gt;", html)
+
+    def test_script_breakout_and_metric_xss_are_escaped(self):
+        malicious_title = '</script><script>alert("xss")</script>\u2028\u2029'
+        xss_ppi = os.path.join(self._tmp.name, "xss_ppi.tsv")
+        with open(xss_ppi, "w", encoding="utf-8") as handle:
+            handle.write(
+                "number_of_nodes\tnumber_of_edges\taverage_node_degree\texpected_number_of_edges\tp_value\n"
+                "2\t<svg/onload=alert(1)>\t1.0\t<b>0.3</b>\t0.01\n"
+            )
+        html = self.build(map_file=self.map_file, ppi_file=xss_ppi, title=malicious_title)
+        self.assertNotIn("</script><script>alert", html)
+        self.assertNotIn("<svg/onload=alert(1)>", html)
+        self.assertIn("&lt;svg/onload=alert(1)&gt;", html)
+        script_payload = APP_DATA_RE.search(html).group(1)
+        self.assertNotIn("\u2028", script_payload)
+        self.assertNotIn("\u2029", script_payload)
+        self.assertNotIn("<", script_payload)
+        self.assertNotIn(">", script_payload)
+        # Payload still decodes identically back to the original title
+        app = extract_app_data(html)
+        self.assertEqual(app["title"], malicious_title)
+        # Modal JS escapes Ego-Network pill, tooltip, and external links
+        self.assertIn("${escapeHtml(protein.preferredName)} Ego-Network", html)
+        self.assertIn("${escapeHtml(nearest[4])}", html)
+        self.assertIn('rel="noopener noreferrer"', html)
+        self.assertIn("functional_enrichment.csv", html)
+
+    def test_json_input_parity_with_tsv(self):
+        map_json = os.path.join(self._tmp.name, "map.json")
+        net_json = os.path.join(self._tmp.name, "net.json")
+        ppi_json = os.path.join(self._tmp.name, "ppi.json")
+        enr_json = os.path.join(self._tmp.name, "enrichment.json")
+        with open(map_json, "w", encoding="utf-8") as handle:
+            json.dump([
+                {
+                    "queryItem": "GENE_A",
+                    "queryIndex": 0,
+                    "stringId": "9606.ENSPTEST1",
+                    "ncbiTaxonId": 9606,
+                    "taxonName": "Homo sapiens",
+                    "preferredName": "GENE_A",
+                    "annotation": "description A",
+                },
+                {
+                    "queryItem": "GENE_B",
+                    "queryIndex": 1,
+                    "stringId": "9606.ENSPTEST2",
+                    "ncbiTaxonId": 9606,
+                    "taxonName": "Homo sapiens",
+                    "preferredName": "GENE_B",
+                    "annotation": "description B",
+                },
+            ], handle)
+        with open(net_json, "w", encoding="utf-8") as handle:
+            json.dump([
+                {
+                    "stringId_A": "9606.ENSPTEST1",
+                    "stringId_B": "9606.ENSPTEST2",
+                    "preferredName_A": "GENE_A",
+                    "preferredName_B": "GENE_B",
+                    "score": 0.912,
+                    "escore": 0.8,
+                    "dscore": 0.7,
+                    "tscore": 0.6,
+                    "ascore": 0.5,
+                },
+            ], handle)
+        with open(ppi_json, "w", encoding="utf-8") as handle:
+            json.dump([{
+                "number_of_nodes": 2,
+                "number_of_edges": 1,
+                "average_node_degree": 1.0,
+                "expected_number_of_edges": 0.3,
+                "p_value": 1.5e-4,
+            }], handle)
+        with open(enr_json, "w", encoding="utf-8") as handle:
+            json.dump([{
+                "category": "KEGG",
+                "term": "hsa04115",
+                "description": "p53 signaling pathway",
+                "fdr": 0.001,
+                "p_value": 0.0001,
+                "number_of_genes": 2,
+                "inputGenes": ["9606.ENSPTEST1", "9606.ENSPTEST2"],
+                "preferredNames": ["GENE_A", "GENE_B"],
+            }], handle)
+
+        html = self.build(
+            map_file=map_json, network_file=net_json, ppi_file=ppi_json, enrichment_file=enr_json
+        )
+        app = extract_app_data(html)
+        self.assertEqual([p["preferredName"] for p in app["proteins"]], ["GENE_A", "GENE_B"])
+        self.assertEqual(app["proteins"][0]["ncbiTaxonId"], "9606")
+        self.assertEqual(len(app["edges"]), 1)
+        self.assertEqual(app["edges"][0]["score"], 0.912)
+        self.assertEqual(app["ppi"]["edges"], 1)
+        self.assertEqual(len(app["enrichment"]), 1)
+        self.assertEqual(app["enrichment"][0]["inputGenes"], "GENE_A,GENE_B")
+
+    def test_malformed_json_fails_loudly(self):
+        bad_json = os.path.join(self._tmp.name, "bad.json")
+        with open(bad_json, "w", encoding="utf-8") as handle:
+            handle.write("{not valid json")
+        with self.assertRaises(json.JSONDecodeError):
+            parse_ppi_stats(bad_json)
+        with self.assertRaises(json.JSONDecodeError):
+            parse_records(bad_json)
+        out = os.path.join(self._tmp.name, "bad_dash.html")
+        proc = run_cli("dashboard", "--ppi_file", bad_json, "--no-fetch-structures", "-o", out)
+        self.assertEqual(proc.returncode, 1)
+        self.assertFalse(os.path.exists(out))
+
+    def test_parse_tsv_handles_bom_and_unmatched_quotes(self):
+        path = os.path.join(self._tmp.name, "quoted_bom.tsv")
+        with open(path, "w", encoding="utf-8-sig") as handle:
+            handle.write("preferredName\tannotation\n")
+            handle.write('GENE_A\t"unmatched quote in description\n')
+            handle.write("GENE_B\tnormal description\n")
+            handle.write("GENE_C\tanother row\n")
+        header, rows = parse_tsv(path)
+        self.assertEqual(header, ["preferredName", "annotation"])
+        self.assertEqual([r["preferredName"] for r in rows], ["GENE_A", "GENE_B", "GENE_C"])
+
+    def test_non_numeric_and_non_finite_edge_subscores_do_not_crash(self):
+        bad_net = os.path.join(self._tmp.name, "bad_scores.tsv")
+        with open(bad_net, "w", encoding="utf-8") as handle:
+            handle.write(
+                "stringId_A\tstringId_B\tpreferredName_A\tpreferredName_B\tscore\tescore\tdscore\ttscore\tascore\n"
+                "A\tB\tGENE_A\tGENE_B\tNaN\tNA\tinf\t-inf\t0.5\n"
+            )
+        html = self.build(map_file=self.map_file, network_file=bad_net)
+        app = extract_app_data(html)
+        edge = app["edges"][0]
+        self.assertEqual((edge["score"], edge["escore"], edge["dscore"], edge["tscore"], edge["ascore"]), (0.0, 0.0, 0.0, 0.0, 0.5))
+
+    def test_dynamic_species_ppi_and_enrichment_headers(self):
+        mouse_map = os.path.join(self._tmp.name, "mouse_map.tsv")
+        nonsig_ppi = os.path.join(self._tmp.name, "nonsig_ppi.tsv")
+        enr_file = os.path.join(self._tmp.name, "enr.tsv")
+        with open(mouse_map, "w", encoding="utf-8") as handle:
+            handle.write(
+                "queryItem\tqueryIndex\tstringId\tncbiTaxonId\ttaxonName\tpreferredName\tannotation\n"
+                "Trp53\t0\t10090.ENSMUSP00000104298\t10090\tMus musculus\tTrp53\tCellular tumor antigen p53\n"
+            )
+        with open(nonsig_ppi, "w", encoding="utf-8") as handle:
+            handle.write(
+                "number_of_nodes\tnumber_of_edges\taverage_node_degree\texpected_number_of_edges\tp_value\n"
+                "1\t0\t0.0\t0.0\t0.99\n"
+            )
+        with open(enr_file, "w", encoding="utf-8") as handle:
+            handle.write(
+                "category\tterm\tdescription\tfdr\tp_value\tnumber_of_genes\tpreferredNames\n"
+                "Process\tGO:0001\ttest term\t0.42\t0.1\t1\tTrp53\n"
+            )
+        html = self.build(map_file=mouse_map, ppi_file=nonsig_ppi, enrichment_file=enr_file)
+        self.assertIn("Mus musculus (NCBI: 10090)", html)
+        self.assertNotIn("Homo sapiens (NCBI: 9606)", html)
+        self.assertIn("Not statistically significant (p &gt; 0.05)", html)
+        self.assertNotIn("Significant network connectivity", html)
+        self.assertIn("Max FDR: 0.4200", html)
+        self.assertNotIn("FDR &le; 0.05", html)
+
+        # Unspecified species and missing PPI/enrichment
+        minimal = self.build(network_file=self.net_file)
+        self.assertIn("Species unspecified", minimal)
+        self.assertIn("PPI enrichment not provided", minimal)
+        self.assertIn("No enrichment terms loaded", minimal)
+
+    def test_http_get_blocks_file_ssrf_redirects_and_bad_timeouts(self):
+        secret_file = os.path.join(self._tmp.name, "secret.txt")
+        with open(secret_file, "w", encoding="utf-8") as handle:
+            handle.write("TOP_SECRET_LOCAL_DATA")
+        # file://, plaintext http://, unapproved hosts, and embedded credentials must return None
+        for url in (
+            f"file://{secret_file}",
+            "http://rest.uniprot.org/uniprotkb/P04637",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://evil.example/model.pdb",
+            "https://user:pass@rest.uniprot.org/uniprotkb/P04637",
+        ):
+            with self.subTest(url=url):
+                self.assertIsNone(_http_get(url, timeout=1.0))
+
+        # Redirect handler must refuse redirects to file://, http://, or unapproved hosts
+        handler = _SafeRedirectHandler()
+        orig_req = urllib.request.Request("https://alphafold.ebi.ac.uk/api/prediction/P04637")
+        for target in (
+            f"file://{secret_file}",
+            "http://alphafold.ebi.ac.uk/files/test.pdb",
+            "https://127.0.0.1/admin",
+            "https://evil.example/pwn.pdb",
+        ):
+            with self.subTest(redirect=target), self.assertRaises(urllib.error.URLError):
+                handler.redirect_request(orig_req, None, 302, "Found", {}, target)
+
+        # Non-positive or non-finite timeouts fail closed
+        for bad_timeout in (0, -5.0, float("nan"), float("inf")):
+            with self.subTest(timeout=bad_timeout):
+                with self.assertRaises(ValueError):
+                    _http_get("https://rest.uniprot.org/uniprotkb/P04637", timeout=bad_timeout)
+                with self.assertRaises(ValueError):
+                    build_dashboard_html(map_file=self.map_file, fetch_structures=False, structure_timeout=bad_timeout)
 
 
 @live_uniprot

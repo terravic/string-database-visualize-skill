@@ -68,6 +68,48 @@ class TestEnrichmentFilteringPureLogic(unittest.TestCase):
         filtered = filter_enrichment_records(records, category="Process", fdr=0.05)
         self.assertEqual([r["term"] for r in filtered], ["GO:0006915"])
 
+    def test_nan_and_inf_fdr_are_excluded_and_do_not_corrupt_sort(self):
+        rows = [
+            "Process\tGO:NAN\tNaN\tnan fdr",
+            "Process\tGO:INF\tinf\tinf fdr",
+            "Process\tGO:0001\t0.02\tsignificant",
+            "Process\tGO:0002\t0.005\tmost significant",
+        ]
+        out_tsv = filter_enrichment_rows(self.HEADER, rows, fdr=0.05)
+        self.assertEqual([r.split("\t")[1] for r in out_tsv], ["GO:0002", "GO:0001"])
+
+        records = [
+            {"category": "Process", "term": "GO:NAN", "fdr": float("nan")},
+            {"category": "Process", "term": "GO:INF", "fdr": float("inf")},
+            {"category": "Process", "term": "GO:0001", "fdr": 0.02},
+            {"category": "Process", "term": "GO:0002", "fdr": 0.005},
+        ]
+        out_json = filter_enrichment_records(records, fdr=0.05)
+        self.assertEqual([r["term"] for r in out_json], ["GO:0002", "GO:0001"])
+
+    def test_invalid_limit_and_fdr_raise_value_error(self):
+        for bad_limit in (0, -3):
+            with self.subTest(limit=bad_limit):
+                with self.assertRaises(ValueError):
+                    filter_enrichment_rows(self.HEADER, self._rows(), limit=bad_limit)
+                with self.assertRaises(ValueError):
+                    filter_enrichment_records([], limit=bad_limit)
+        for bad_fdr in (float("nan"), float("inf"), -0.01, 1.5):
+            with self.subTest(fdr=bad_fdr):
+                with self.assertRaises(ValueError):
+                    filter_enrichment_rows(self.HEADER, self._rows(), fdr=bad_fdr)
+                with self.assertRaises(ValueError):
+                    filter_enrichment_records([], fdr=bad_fdr)
+
+    def test_missing_category_column_drops_rows_like_json(self):
+        no_cat_header = ["term", "fdr", "description"]
+        no_cat_rows = ["hsa04115\t0.001\tp53 pathway"]
+        self.assertEqual(filter_enrichment_rows(no_cat_header, no_cat_rows, category="KEGG"), [])
+        self.assertEqual(
+            filter_enrichment_records([{"term": "hsa04115", "fdr": 0.001}], category="KEGG"),
+            [],
+        )
+
 
 @live_string
 class TestEnrichmentFilteringLive(unittest.TestCase):

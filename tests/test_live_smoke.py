@@ -229,8 +229,8 @@ class TestLiveSmoke(unittest.TestCase):
         # The payload must be the real enrichment table STRING documents, not a
         # status blob that happened to be written to the results path.
         with open(results_file, "r", encoding="utf-8") as handle:
-            header = handle.readline().rstrip("\n").split("\t")
-            first_row = handle.readline().rstrip("\n").split("\t")
+            header = handle.readline().rstrip("\r\n").split("\t")
+            first_row = handle.readline().rstrip("\r\n").split("\t")
         for column in ("category", "termID", "falseDiscoveryRate", "proteinLabels", "proteinInputValues"):
             self.assertIn(column, header, f"missing '{column}' in GSEA results header")
         self.assertEqual(len(first_row), len(header), "result row does not match header width")

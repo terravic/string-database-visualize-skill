@@ -57,6 +57,22 @@ class TestRankedInputValidation(unittest.TestCase):
         valid, _ = parse_ranked_tsv(path)
         self.assertEqual([row.split("\t")[1] for row in valid], ["0.001", "-420.0"])
 
+    def test_rejects_nan_and_infinity_scores(self):
+        path = self._write("TP53\tnan\nMDM2\tinf\nRB1\t-Infinity\nATM\t2.5\n")
+        valid, malformed = parse_ranked_tsv(path)
+        self.assertEqual(valid, ["ATM\t2.5"])
+        self.assertEqual(len(malformed), 3)
+        self.assertTrue(all("Non-finite" in reason for _, reason in malformed))
+
+    def test_handles_utf8_bom_and_unmatched_quotes(self):
+        handle = tempfile.NamedTemporaryFile("w", suffix=".tsv", delete=False, encoding="utf-8-sig")
+        handle.write('# header comment\n"GENE_A\t1.5\nGENE_B\t-2.0\n')
+        handle.close()
+        self.addCleanup(os.unlink, handle.name)
+        valid, malformed = parse_ranked_tsv(handle.name)
+        self.assertEqual(malformed, [])
+        self.assertEqual(valid, ['"GENE_A\t1.5', "GENE_B\t-2.0"])
+
     def test_cli_exits_nonzero_when_no_valid_rows(self):
         """Validation must fail the pipeline before any request is sent."""
         path = self._write("# only a comment\nBROKEN_ROW\n")
