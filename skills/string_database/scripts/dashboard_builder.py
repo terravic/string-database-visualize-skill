@@ -9,28 +9,32 @@ Generates standalone, responsive HTML/JS/CSS dashboards with:
 - Interactive Linear Domain Architecture Map built from UniProt feature annotations resolved at build time.
 - Interactive Physics-based Network Graph: drag, pan, zoom, layout selector (Physics, Concentric, Circular),
   Ego-network focus, and live confidence score slider.
-- STRING Multi-Channel Evidence Inspector: Experimental, Curated DB, Text Mining, and Co-expression subscores
-  with a native polar radar chart.
+- STRING Multi-Channel Evidence Inspector: Experimental, Curated DB, and Text Mining subscores
+  listed per direct interacting partner.
 - Bidirectional Cross-Highlighting: Hovering pathways highlights network nodes; clicking nodes filters enrichment terms.
-- Dual Enrichment Views: Searchable, sortable table and Significance Bubble / Dot Plot.
+- Dual Enrichment Views: Searchable, category-filterable table and Significance Bubble / Dot Plot.
 - Light / Dark Theme toggle with SVG icons.
-- CSV export for functional enrichment and interaction tables.
+- CSV export for filtered functional enrichment terms.
 
 Every value rendered by the dashboard originates either from the STRING CLI output files supplied by the
 caller or from a live lookup against UniProt / AlphaFold / RCSB. There is no built-in gene table and no
 placeholder content.
 """
 
+import contextlib
 import csv
+import heapq
 import html
+import io
 import json
 import logging
 import math
 import os
+import stat
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, TextIO, Tuple
 
 LOGGER = logging.getLogger("dashboard_builder")
 
@@ -44,6 +48,11 @@ _ALLOWED_HOST_SUFFIXES = ("uniprot.org", "ebi.ac.uk", "rcsb.org")
 
 DEFAULT_TIMEOUT = 10.0
 MAX_DOMAINS_PER_PROTEIN = 8
+MAX_ENRICHMENT_TERMS = 150
+_SOURCE_ALPHAFOLD = "alphafold"
+_SOURCE_RCSB = "rcsb"
+_PREFERRED_FEATURE_TYPES = frozenset({"Domain", "DNA binding", "Zinc finger"})
+_PRIMARY_ALT_LOCS = (" ", "A")
 
 # Deterministic palette applied to whatever domains UniProt reports.
 DOMAIN_PALETTE = [
@@ -144,37 +153,52 @@ def _uniprot_query(preferred_name: str, string_id: str, taxon_id: str) -> str:
     return " OR ".join(clauses)
 
 
+def _is_plain_int(value: Any) -> bool:
+    """Return True for ``int`` values excluding ``bool``."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _empty_annotation() -> Dict[str, Any]:
+    """Return a fresh empty protein annotation record."""
+    return {"uniprot": "", "pdb": "", "length": 0, "domain_list": [], "domains": ""}
+
+
+def _first_dict(payload: Any) -> Optional[Dict[str, Any]]:
+    """Return ``payload`` if it is a dict, or its first element if it is a list starting with a dict."""
+    if isinstance(payload, dict):
+        return payload
+    if isinstance(payload, list) and payload and isinstance(payload[0], dict):
+        return payload[0]
+    return None
+
+
+def _parse_domain_feature(feature: Any) -> Optional[Dict[str, Any]]:
+    """Extract a validated domain feature dict from a single UniProt feature object."""
+    if not isinstance(feature, dict):
+        return None
+    raw_type = feature.get("type")
+    ftype = raw_type if isinstance(raw_type, str) else ""
+    location = feature.get("location")
+    if not isinstance(location, dict):
+        return None
+    start_obj = location.get("start")
+    end_obj = location.get("end")
+    start = start_obj.get("value") if isinstance(start_obj, dict) else None
+    end = end_obj.get("value") if isinstance(end_obj, dict) else None
+    if not _is_plain_int(start) or not _is_plain_int(end) or end < start:
+        return None
+    raw_desc = feature.get("description")
+    name = raw_desc.strip() if isinstance(raw_desc, str) else ""
+    return {"type": ftype, "name": name or ftype, "start": start, "end": end}
+
+
 def _extract_domains(entry: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Convert UniProt feature records into domain-track segments."""
     raw_features = entry.get("features")
     features = raw_features if isinstance(raw_features, list) else []
-    typed: List[Dict[str, Any]] = []
-    for feature in features:
-        if not isinstance(feature, dict):
-            continue
-        ftype = feature.get("type", "")
-        if not isinstance(ftype, str):
-            ftype = ""
-        raw_desc = feature.get("description")
-        description = (raw_desc if isinstance(raw_desc, str) and raw_desc else ftype).strip()
-        location = feature.get("location")
-        if not isinstance(location, dict):
-            continue
-        start_obj = location.get("start")
-        end_obj = location.get("end")
-        start = start_obj.get("value") if isinstance(start_obj, dict) else None
-        end = end_obj.get("value") if isinstance(end_obj, dict) else None
-        if (
-            isinstance(start, bool)
-            or isinstance(end, bool)
-            or not isinstance(start, int)
-            or not isinstance(end, int)
-            or end < start
-        ):
-            continue
-        typed.append({"type": ftype, "name": description or ftype, "start": start, "end": end})
+    typed = [parsed for feature in features if (parsed := _parse_domain_feature(feature)) is not None]
 
-    preferred = [f for f in typed if f["type"] in ("Domain", "DNA binding", "Zinc finger")]
+    preferred = [f for f in typed if f["type"] in _PREFERRED_FEATURE_TYPES]
     if not preferred:
         preferred = [
             f
@@ -183,17 +207,15 @@ def _extract_domains(entry: Dict[str, Any]) -> List[Dict[str, Any]]:
         ]
 
     preferred.sort(key=lambda f: f["start"])
-    segments = []
-    for index, feature in enumerate(preferred[:MAX_DOMAINS_PER_PROTEIN]):
-        segments.append(
-            {
-                "name": feature["name"],
-                "start": feature["start"],
-                "end": feature["end"],
-                "color": DOMAIN_PALETTE[index % len(DOMAIN_PALETTE)],
-            }
-        )
-    return segments
+    return [
+        {
+            "name": feature["name"],
+            "start": feature["start"],
+            "end": feature["end"],
+            "color": DOMAIN_PALETTE[index % len(DOMAIN_PALETTE)],
+        }
+        for index, feature in enumerate(preferred[:MAX_DOMAINS_PER_PROTEIN])
+    ]
 
 
 def resolve_protein_annotation(
@@ -209,10 +231,9 @@ def resolve_protein_annotation(
     empty-but-well-formed record when nothing can be resolved, so callers never have
     to substitute placeholder values.
     """
-    empty: Dict[str, Any] = {"uniprot": "", "pdb": "", "length": 0, "domain_list": [], "domains": ""}
     query = _uniprot_query(preferred_name, string_id, taxon_id)
     if not query:
-        return empty
+        return _empty_annotation()
 
     url = (
         f"{UNIPROT_SEARCH_URL}?query={urllib.parse.quote(query)}"
@@ -220,26 +241,29 @@ def resolve_protein_annotation(
     )
     payload = _http_get_json(url, timeout)
     results = payload.get("results") if isinstance(payload, dict) else None
-    if not isinstance(results, list) or not results or not isinstance(results[0], dict):
+    entry = _first_dict(results) if isinstance(results, list) else None
+    if entry is None:
         LOGGER.info("No UniProt entry resolved for %s (%s)", preferred_name or "?", string_id or "no STRING id")
-        return empty
+        return _empty_annotation()
 
-    entry = results[0]
     raw_xrefs = entry.get("uniProtKBCrossReferences")
     xrefs = raw_xrefs if isinstance(raw_xrefs, list) else []
-    pdb_ids = [
-        xref["id"]
-        for xref in xrefs
-        if isinstance(xref, dict) and xref.get("database") == "PDB" and isinstance(xref.get("id"), str) and xref["id"]
-    ]
+    first_pdb = next(
+        (
+            xref["id"]
+            for xref in xrefs
+            if isinstance(xref, dict) and xref.get("database") == "PDB" and isinstance(xref.get("id"), str) and xref["id"]
+        ),
+        "",
+    )
     domain_list = _extract_domains(entry)
     raw_acc = entry.get("primaryAccession")
     seq_obj = entry.get("sequence")
     raw_len = seq_obj.get("length", 0) if isinstance(seq_obj, dict) else 0
-    seq_len = raw_len if isinstance(raw_len, int) and not isinstance(raw_len, bool) and raw_len >= 0 else 0
+    seq_len = raw_len if _is_plain_int(raw_len) and raw_len >= 0 else 0
     return {
         "uniprot": raw_acc if isinstance(raw_acc, str) else "",
-        "pdb": pdb_ids[0] if pdb_ids else "",
+        "pdb": first_pdb,
         "length": seq_len,
         "domain_list": domain_list,
         "domains": ", ".join(f"{d['name']} ({d['start']}-{d['end']})" for d in domain_list),
@@ -279,7 +303,7 @@ def _sanitize_metric(value: Any, default: Any = "N/A") -> Any:
 def _serialize_js_json(data: Any) -> str:
     """Serialize JSON safely for embedding inside an HTML ``<script>`` block."""
     return (
-        json.dumps(data, allow_nan=False)
+        json.dumps(data, allow_nan=False, separators=(",", ":"))
         .replace("&", "\\u0026")
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
@@ -288,71 +312,139 @@ def _serialize_js_json(data: Any) -> str:
     )
 
 
+def _open_regular_text(filepath: Optional[str]) -> Optional[TextIO]:
+    """Open ``filepath`` as UTF-8 (stripping any BOM) if it refers to a regular file."""
+    if not filepath:
+        return None
+    try:
+        handle = open(filepath, "r", encoding="utf-8-sig", newline="")
+    except (FileNotFoundError, IsADirectoryError):
+        return None
+    except PermissionError:
+        if os.path.isdir(filepath):
+            return None
+        raise
+    if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+        handle.close()
+        return None
+    return handle
+
+
+def _parse_tsv_header(reader: Any) -> List[str]:
+    """Advance ``reader`` past blank lines and leading ``#`` comments to return the header."""
+    for row in reader:
+        if row and not row[0].startswith("#"):
+            return [col.strip() for col in row]
+    return []
+
+
+def _iter_tsv_dicts(reader: Any, header: Sequence[str]) -> Iterator[Dict[str, str]]:
+    """Yield stripped column dicts from the remaining rows of a TSV reader."""
+    header_len = len(header)
+    for row in reader:
+        if not row:
+            continue
+        yield {
+            (header[i] if i < header_len else f"col_{i}"): col.strip()
+            for i, col in enumerate(row)
+        }
+
+
+@contextlib.contextmanager
+def _open_records(filepath: Optional[str]) -> Iterator[Iterator[Dict[str, Any]]]:
+    """Stream row dicts from a STRING TSV or JSON file, opening it at most once."""
+    handle = _open_regular_text(filepath)
+    if handle is None:
+        yield iter(())
+        return
+    with handle:
+        first_char = ""
+        while True:
+            ch = handle.read(1)
+            if not ch or not ch.isspace():
+                first_char = ch
+                break
+        if not first_char:
+            yield iter(())
+            return
+        handle.seek(0)
+        if first_char in ("[", "{"):
+            data = json.load(handle)
+            if isinstance(data, list):
+                if any(not isinstance(row, dict) for row in data):
+                    raise ValueError(f"Expected list of JSON objects in {filepath}")
+                yield iter(data)
+            else:
+                yield iter((data,))
+            return
+        reader = csv.reader(handle, delimiter="\t", quoting=csv.QUOTE_NONE)
+        header = _parse_tsv_header(reader)
+        yield _iter_tsv_dicts(reader, header) if header else iter(())
+
+
 def parse_tsv(filepath: str) -> Tuple[List[str], List[Dict[str, str]]]:
     """Parse TSV file into header columns and row dicts."""
-    if not filepath or not os.path.isfile(filepath):
+    handle = _open_regular_text(filepath)
+    if handle is None:
         return [], []
-    rows = []
-    with open(filepath, "r", encoding="utf-8-sig", newline="") as f:
-        reader = csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE)
-        header = None
-        for r in reader:
-            if not r or (r[0].startswith("#") and header is None):
-                continue
-            if header is None:
-                header = [col.strip() for col in r]
-            else:
-                row_dict = {}
-                for i, col in enumerate(r):
-                    key = header[i] if i < len(header) else f"col_{i}"
-                    row_dict[key] = col.strip()
-                rows.append(row_dict)
-    return header or [], rows
+    with handle:
+        reader = csv.reader(handle, delimiter="\t", quoting=csv.QUOTE_NONE)
+        header = _parse_tsv_header(reader)
+        return (header, list(_iter_tsv_dicts(reader, header))) if header else ([], [])
 
 
 def parse_records(filepath: str) -> List[Dict[str, Any]]:
     """Parse a STRING CLI TSV or JSON output file into a list of row dicts."""
-    if not filepath or not os.path.isfile(filepath):
-        return []
-    with open(filepath, "r", encoding="utf-8-sig", newline="") as f:
-        content = f.read()
-    stripped = content.lstrip()
-    if not stripped:
-        return []
-    if stripped.startswith("[") or stripped.startswith("{"):
-        data = json.loads(stripped)
-        if isinstance(data, list):
-            if any(not isinstance(row, dict) for row in data):
-                raise ValueError(f"Expected list of JSON objects in {filepath}")
-            return data
-        if isinstance(data, dict):
-            return [data]
-        raise ValueError(f"Expected JSON object or list in {filepath}")
-    _, rows = parse_tsv(filepath)
-    return rows
+    with _open_records(filepath) as records:
+        return list(records)
 
 
 def parse_ppi_stats(filepath: str) -> Dict[str, Any]:
     """Parse PPI enrichment stats from TSV or JSON (failing loudly on malformed JSON)."""
-    if not filepath or not os.path.isfile(filepath):
-        return {}
-    with open(filepath, "r", encoding="utf-8-sig", newline="") as f:
-        content = f.read().strip()
-    if not content:
-        return {}
-    if content.startswith("{") or content.startswith("["):
-        data = json.loads(content)
-        if isinstance(data, list):
-            if not data:
-                return {}
-            if not isinstance(data[0], dict):
-                raise ValueError(f"Expected JSON object in {filepath}")
-            return data[0]
-        if isinstance(data, dict):
-            return data
-        raise ValueError(f"Expected JSON object or list in {filepath}")
-    _, rows = parse_tsv(filepath)
-    return rows[0] if rows else {}
+    with _open_records(filepath) as records:
+        return next(records, {})
+
+
+def _parse_pdb_ca_lines(lines: Iterable[str]) -> List[List[Any]]:
+    """Extract centered Alpha-Carbon records from an iterable of PDB lines."""
+    ca_residues: List[List[Any]] = []
+    target_chain: Optional[str] = None
+    for line in lines:
+        if line.startswith("ENDMDL") and ca_residues:
+            break
+        if not line.startswith("ATOM") or line[12:16].strip() != "CA":
+            continue
+        if line[16:17] not in _PRIMARY_ALT_LOCS:
+            continue
+        chain_id = line[21:22]
+        if target_chain is None:
+            target_chain = chain_id
+        elif chain_id != target_chain:
+            continue
+        try:
+            res_name = line[17:20].strip()
+            res_num = int(line[22:26].strip())
+            x = float(line[30:38].strip())
+            y = float(line[38:46].strip())
+            z = float(line[46:54].strip())
+            b = float(line[60:66].strip()) if len(line) >= 66 else 0.0
+        except ValueError:
+            continue
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z) and math.isfinite(b)):
+            continue
+        ca_residues.append([round(x, 2), round(y, 2), round(z, 2), round(b, 1), res_name, res_num])
+
+    if not ca_residues:
+        return []
+    count = len(ca_residues)
+    avg_x = sum(r[0] for r in ca_residues) / count
+    avg_y = sum(r[1] for r in ca_residues) / count
+    avg_z = sum(r[2] for r in ca_residues) / count
+    for r in ca_residues:
+        r[0] = round(r[0] - avg_x, 2)
+        r[1] = round(r[1] - avg_y, 2)
+        r[2] = round(r[2] - avg_z, 2)
+    return ca_residues
 
 
 def parse_pdb_ca_atoms(pdb_text: str) -> List[List[Any]]:
@@ -362,44 +454,15 @@ def parse_pdb_ca_atoms(pdb_text: str) -> List[List[Any]]:
     and first protein chain so homomultimers/NMR ensembles do not draw spurious
     cross-chain bonds.
     """
-    ca_residues: List[List[Any]] = []
-    target_chain: Optional[str] = None
-    for line in pdb_text.splitlines():
-        if line.startswith("ENDMDL") and ca_residues:
-            break
-        if line.startswith("ATOM") and line[12:16].strip() == "CA":
-            alt_loc = line[16:17]
-            if alt_loc not in (" ", "A", ""):
-                continue
-            chain_id = line[21:22]
-            if target_chain is None:
-                target_chain = chain_id
-            elif chain_id != target_chain:
-                continue
-            try:
-                res_name = line[17:20].strip()
-                res_num = int(line[22:26].strip())
-                x = float(line[30:38].strip())
-                y = float(line[38:46].strip())
-                z = float(line[46:54].strip())
-                b = float(line[60:66].strip()) if len(line) >= 66 else 0.0
-            except ValueError:
-                continue
-            if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z) and math.isfinite(b)):
-                continue
-            ca_residues.append([round(x, 2), round(y, 2), round(z, 2), round(b, 1), res_name, res_num])
+    return _parse_pdb_ca_lines(io.StringIO(pdb_text))
 
-    # Center coordinates around origin (0, 0, 0)
-    if ca_residues:
-        avg_x = sum(r[0] for r in ca_residues) / len(ca_residues)
-        avg_y = sum(r[1] for r in ca_residues) / len(ca_residues)
-        avg_z = sum(r[2] for r in ca_residues) / len(ca_residues)
-        for r in ca_residues:
-            r[0] = round(r[0] - avg_x, 2)
-            r[1] = round(r[1] - avg_y, 2)
-            r[2] = round(r[2] - avg_z, 2)
 
-    return ca_residues
+def _fetch_pdb_ca_atoms(url: str, timeout: float) -> List[List[Any]]:
+    """Download a PDB file from an approved host and return centered C-alpha records."""
+    payload = _http_get(url, timeout)
+    if payload is None:
+        return []
+    return _parse_pdb_ca_lines(io.StringIO(payload.decode("utf-8", errors="replace")))
 
 
 def fetch_structure_coords(
@@ -421,31 +484,21 @@ def fetch_structure_coords(
 
     if uniprot_acc:
         quoted_acc = urllib.parse.quote(uniprot_acc, safe="")
-        metadata = _http_get_json(ALPHAFOLD_API_URL.format(accession=quoted_acc), timeout)
-        pdb_url = ""
-        if isinstance(metadata, list) and metadata and isinstance(metadata[0], dict):
-            raw_url = metadata[0].get("pdbUrl", "")
-            pdb_url = raw_url if isinstance(raw_url, str) else ""
-        elif isinstance(metadata, dict):
-            raw_url = metadata.get("pdbUrl", "")
-            pdb_url = raw_url if isinstance(raw_url, str) else ""
-        if pdb_url:
-            payload = _http_get(pdb_url, timeout)
-            if payload is not None:
-                residues = parse_pdb_ca_atoms(payload.decode("utf-8", errors="replace"))
-                if residues:
-                    LOGGER.debug("AlphaFold structure resolved for %s (%d residues)", uniprot_acc, len(residues))
-                    return residues, "alphafold"
+        entry = _first_dict(_http_get_json(ALPHAFOLD_API_URL.format(accession=quoted_acc), timeout))
+        raw_url = entry.get("pdbUrl") if entry else None
+        if isinstance(raw_url, str) and raw_url:
+            residues = _fetch_pdb_ca_atoms(raw_url, timeout)
+            if residues:
+                LOGGER.debug("AlphaFold structure resolved for %s (%d residues)", uniprot_acc, len(residues))
+                return residues, _SOURCE_ALPHAFOLD
         LOGGER.info("No AlphaFold model retrieved for %s", uniprot_acc)
 
     if pdb_fallback:
         quoted_pdb = urllib.parse.quote(pdb_fallback, safe="")
-        payload = _http_get(RCSB_DOWNLOAD_URL.format(pdb_id=quoted_pdb), timeout)
-        if payload is not None:
-            residues = parse_pdb_ca_atoms(payload.decode("utf-8", errors="replace"))
-            if residues:
-                LOGGER.debug("RCSB structure %s resolved (%d residues)", pdb_fallback, len(residues))
-                return residues, "rcsb"
+        residues = _fetch_pdb_ca_atoms(RCSB_DOWNLOAD_URL.format(pdb_id=quoted_pdb), timeout)
+        if residues:
+            LOGGER.debug("RCSB structure %s resolved (%d residues)", pdb_fallback, len(residues))
+            return residues, _SOURCE_RCSB
         LOGGER.info("No experimental structure retrieved for PDB entry %s", pdb_fallback)
 
     return [], ""
@@ -456,8 +509,8 @@ def _format_species_label(proteins: List[Dict[str, Any]]) -> str:
     taxa = []
     seen = set()
     for p in proteins:
-        name = str(p.get("taxonName") or "").strip()
-        tid = str(p.get("ncbiTaxonId") or "").strip()
+        name = p["taxonName"].strip()
+        tid = p["ncbiTaxonId"].strip()
         if not name and not tid:
             continue
         key = (name, tid)
@@ -476,27 +529,48 @@ def _format_species_label(proteins: List[Dict[str, Any]]) -> str:
 
 def _format_ppi_significance(ppi_pval: Any) -> Tuple[str, str]:
     """Return ``(color, subtext)`` derived from the actual PPI enrichment p-value."""
-    try:
-        if isinstance(ppi_pval, bool):
-            raise ValueError("bool is not a p-value")
-        val = float(ppi_pval)
-        if not math.isfinite(val):
-            raise ValueError("non-finite p-value")
-    except (TypeError, ValueError):
+    val = _safe_finite_float(ppi_pval, default=math.nan)
+    if math.isnan(val):
         return "var(--text-muted)", "PPI enrichment not provided"
     if val <= 0.05:
         return "#10b981", "Significant network connectivity (p \u2264 0.05)"
     return "var(--text-secondary)", "Not statistically significant (p > 0.05)"
 
 
-def _format_enrichment_subtext(enrichment_data: List[Dict[str, Any]]) -> str:
+def _format_enrichment_subtext(max_fdr: Optional[float]) -> str:
     """Return an accurate FDR summary for the loaded enrichment terms."""
-    if not enrichment_data:
+    if max_fdr is None:
         return "No enrichment terms loaded"
-    max_fdr = max(item["fdr"] for item in enrichment_data)
     if max_fdr < 0.001:
         return f"Max FDR: {max_fdr:.2e}"
     return f"Max FDR: {max_fdr:.4f}"
+
+
+def _build_protein_record(
+    query_item: str,
+    preferred_name: str,
+    string_id: str,
+    annotation: str,
+    taxon_id: str,
+    taxon_name: str,
+    info: Dict[str, Any],
+    structure_source: str,
+) -> Dict[str, Any]:
+    """Assemble one serialized protein entry for the dashboard payload."""
+    return {
+        "queryItem": query_item,
+        "preferredName": preferred_name,
+        "stringId": string_id,
+        "annotation": annotation,
+        "ncbiTaxonId": taxon_id,
+        "taxonName": taxon_name,
+        "uniprotId": info["uniprot"],
+        "pdbId": info["pdb"],
+        "domains": info["domains"],
+        "domainList": info["domain_list"],
+        "seqLength": info["length"],
+        "structureSource": structure_source,
+    }
 
 
 def build_dashboard_html(
@@ -522,63 +596,100 @@ def build_dashboard_html(
     """
     structure_timeout = _validate_timeout(structure_timeout)
 
-    annotation_cache: Dict[str, Dict[str, Any]] = {}
+    annotation_cache: Dict[str, Tuple[Dict[str, Any], List[List[Any]], str]] = {}
+    structure_cache: Dict[Tuple[str, str], Tuple[List[List[Any]], str]] = {}
     structures: Dict[str, List[List[Any]]] = {}
     structure_sources: Dict[str, str] = {}
 
-    def annotate(preferred_name: str, string_id: str, taxon_id: str) -> Dict[str, Any]:
-        """Resolve (and cache) live annotation + structure for one protein."""
-        empty = {"uniprot": "", "pdb": "", "length": 0, "domain_list": [], "domains": ""}
+    def resolve_and_record(preferred_name: str, string_id: str, taxon_id: str) -> Tuple[Dict[str, Any], str]:
+        """Resolve (and cache) live annotation and structure coordinates for one protein."""
         if not fetch_structures:
-            return empty
+            return _empty_annotation(), ""
         cache_key = string_id or preferred_name
-        if cache_key in annotation_cache:
-            return annotation_cache[cache_key]
-
-        info = resolve_protein_annotation(
-            preferred_name=preferred_name,
-            string_id=string_id,
-            taxon_id=taxon_id,
-            timeout=structure_timeout,
-        )
-        annotation_cache[cache_key] = info
-
-        if info.get("uniprot") or info.get("pdb"):
-            coords, source = fetch_structure_coords(
-                info.get("uniprot", ""), info.get("pdb", ""), timeout=structure_timeout
+        cached = annotation_cache.get(cache_key)
+        if cached is None:
+            info = resolve_protein_annotation(
+                preferred_name=preferred_name,
+                string_id=string_id,
+                taxon_id=taxon_id,
+                timeout=structure_timeout,
             )
-            if coords:
-                structures[preferred_name] = coords
-                structure_sources[preferred_name] = source
-        return info
+            struct_key = (info["uniprot"], info["pdb"])
+            if any(struct_key):
+                if struct_key not in structure_cache:
+                    structure_cache[struct_key] = fetch_structure_coords(
+                        struct_key[0], struct_key[1], timeout=structure_timeout
+                    )
+                coords, source = structure_cache[struct_key]
+            else:
+                coords, source = [], ""
+            cached = (info, coords, source)
+            annotation_cache[cache_key] = cached
 
-    # 1. Parse Mapping Data (TSV or JSON)
-    mapped_rows = parse_records(map_file) if map_file else []
-    proteins = []
+        info, coords, source = cached
+        if coords:
+            structures[preferred_name] = coords
+            structure_sources[preferred_name] = source
+            return info, source
+        return info, ""
 
-    for r in mapped_rows:
-        query_item = str(r.get("queryItem") or "")
-        pname = str(r.get("preferredName") or query_item)
-        string_id = str(r.get("stringId") or "")
-        taxon = str(r.get("ncbiTaxonId") if r.get("ncbiTaxonId") is not None else "")
-        info = annotate(pname, string_id, taxon)
+    proteins: List[Dict[str, Any]] = []
+    with _open_records(map_file) as mapped_rows:
+        for row in mapped_rows:
+            query_item = str(row.get("queryItem") or "")
+            pname = str(row.get("preferredName") or query_item)
+            string_id = str(row.get("stringId") or "")
+            raw_taxon = row.get("ncbiTaxonId")
+            taxon = str(raw_taxon) if raw_taxon is not None else ""
+            info, source = resolve_and_record(pname, string_id, taxon)
+            proteins.append(
+                _build_protein_record(
+                    query_item=query_item or pname,
+                    preferred_name=pname,
+                    string_id=string_id,
+                    annotation=str(row.get("annotation") or ""),
+                    taxon_id=taxon,
+                    taxon_name=str(row.get("taxonName") or ""),
+                    info=info,
+                    structure_source=source,
+                )
+            )
 
-        proteins.append({
-            "queryItem": query_item or pname,
-            "preferredName": pname,
-            "stringId": string_id,
-            "annotation": str(r.get("annotation") or ""),
-            "ncbiTaxonId": taxon,
-            "taxonName": str(r.get("taxonName") or ""),
-            "uniprotId": info.get("uniprot", ""),
-            "pdbId": info.get("pdb", ""),
-            "domains": info.get("domains", ""),
-            "domainList": info.get("domain_list", []),
-            "seqLength": info.get("length", 0),
-            "structureSource": structure_sources.get(pname, ""),
-        })
+    edges: List[Dict[str, Any]] = []
+    with _open_records(network_file) as net_rows:
+        for row in net_rows:
+            edges.append({
+                "source": str(row.get("preferredName_A") or row.get("stringId_A") or ""),
+                "target": str(row.get("preferredName_B") or row.get("stringId_B") or ""),
+                "score": _safe_finite_float(row.get("score"), 0.0),
+                "escore": _safe_finite_float(row.get("escore"), 0.0),
+                "dscore": _safe_finite_float(row.get("dscore"), 0.0),
+                "tscore": _safe_finite_float(row.get("tscore"), 0.0),
+                "ascore": _safe_finite_float(row.get("ascore"), 0.0),
+            })
 
-    # 2. Parse PPI Stats (TSV or JSON)
+    # Derive nodes from the network when no mapping file was supplied.
+    if not proteins and edges:
+        seen_nodes: Set[str] = set()
+        for edge in edges:
+            for node_name in (edge["source"], edge["target"]):
+                if not node_name or node_name in seen_nodes:
+                    continue
+                seen_nodes.add(node_name)
+                info, source = resolve_and_record(node_name, "", "")
+                proteins.append(
+                    _build_protein_record(
+                        query_item=node_name,
+                        preferred_name=node_name,
+                        string_id=node_name,
+                        annotation="Derived from interaction network edges",
+                        taxon_id="",
+                        taxon_name="",
+                        info=info,
+                        structure_source=source,
+                    )
+                )
+
     ppi_data = parse_ppi_stats(ppi_file) if ppi_file else {}
     nodes_count = _sanitize_metric(ppi_data.get("number_of_nodes"), len(proteins))
     edges_count = _sanitize_metric(ppi_data.get("number_of_edges"), "N/A")
@@ -586,81 +697,42 @@ def build_dashboard_html(
     avg_degree = _sanitize_metric(ppi_data.get("average_node_degree"), "N/A")
     ppi_pval = _sanitize_metric(ppi_data.get("p_value"), "N/A")
 
-    # 3. Parse Network Edges (TSV or JSON)
-    net_rows = parse_records(network_file) if network_file else []
-    edges = []
-    for r in net_rows:
-        edges.append({
-            "source": str(r.get("preferredName_A") or r.get("stringId_A") or ""),
-            "target": str(r.get("preferredName_B") or r.get("stringId_B") or ""),
-            "score": _safe_finite_float(r.get("score"), 0.0),
-            "escore": _safe_finite_float(r.get("escore"), 0.0),
-            "dscore": _safe_finite_float(r.get("dscore"), 0.0),
-            "tscore": _safe_finite_float(r.get("tscore"), 0.0),
-            "ascore": _safe_finite_float(r.get("ascore"), 0.0),
-        })
+    enrichment_count = 0
+    max_fdr: Optional[float] = None
+    categories_set: Set[str] = set()
 
-    # Derive nodes from the network when no mapping file was supplied
-    if not proteins and edges:
-        seen_nodes = set()
-        for e in edges:
-            for n in (e["source"], e["target"]):
-                if n and n not in seen_nodes:
-                    seen_nodes.add(n)
-                    info = annotate(n, "", "")
-                    proteins.append({
-                        "queryItem": n,
-                        "preferredName": n,
-                        "stringId": n,
-                        "annotation": "Derived from interaction network edges",
-                        "ncbiTaxonId": "",
-                        "taxonName": "",
-                        "uniprotId": info.get("uniprot", ""),
-                        "pdbId": info.get("pdb", ""),
-                        "domains": info.get("domains", ""),
-                        "domainList": info.get("domain_list", []),
-                        "seqLength": info.get("length", 0),
-                        "structureSource": structure_sources.get(n, ""),
-                    })
-        if "number_of_nodes" not in ppi_data:
-            nodes_count = len(proteins)
+    def _iter_enrichment(rows: Iterable[Dict[str, Any]]) -> Iterator[Dict[str, Any]]:
+        nonlocal enrichment_count, max_fdr
+        for row in rows:
+            cat = str(row.get("category") or "General")
+            categories_set.add(cat)
+            fdr_num = _safe_finite_float(row.get("fdr"), 1.0)
+            enrichment_count += 1
+            if max_fdr is None or fdr_num > max_fdr:
+                max_fdr = fdr_num
+            # Prefer preferredNames so cross-highlighting matches node preferredName even
+            # when enrichment was queried with STRING or UniProt IDs.
+            raw_genes = row.get("preferredNames") or row.get("inputGenes") or ""
+            genes_str = ",".join(str(g) for g in raw_genes) if isinstance(raw_genes, list) else str(raw_genes)
+            yield {
+                "category": cat,
+                "term": str(row.get("term") or ""),
+                "description": str(row.get("description") or ""),
+                "fdr": fdr_num,
+                "p_value": _safe_finite_float(row.get("p_value"), 1.0),
+                "geneCount": _safe_int(row.get("number_of_genes"), 0),
+                "inputGenes": genes_str,
+            }
 
-    # 4. Parse Functional Enrichment (TSV or JSON)
-    enrich_rows = parse_records(enrichment_file) if enrichment_file else []
-    enrichment_data = []
-    categories_set = set()
-    for r in enrich_rows:
-        cat = str(r.get("category") or "General")
-        categories_set.add(cat)
-        fdr_num = _safe_finite_float(r.get("fdr"), 1.0)
-        pval_num = _safe_finite_float(r.get("p_value"), 1.0)
-        gcount_num = _safe_int(r.get("number_of_genes"), 0)
-
-        # Prefer preferredNames so cross-highlighting matches node preferredName even
-        # when enrichment was queried with STRING or UniProt IDs.
-        raw_genes = r.get("preferredNames") or r.get("inputGenes") or ""
-        if isinstance(raw_genes, list):
-            genes_str = ",".join(str(g) for g in raw_genes)
-        else:
-            genes_str = str(raw_genes)
-
-        enrichment_data.append({
-            "category": cat,
-            "term": str(r.get("term") or ""),
-            "description": str(r.get("description") or ""),
-            "fdr": fdr_num,
-            "p_value": pval_num,
-            "geneCount": gcount_num,
-            "inputGenes": genes_str,
-        })
-
-    enrichment_data.sort(key=lambda x: x["fdr"])
+    with _open_records(enrichment_file) as enrich_rows:
+        top_enrichment = heapq.nsmallest(
+            MAX_ENRICHMENT_TERMS, _iter_enrichment(enrich_rows), key=lambda item: item["fdr"]
+        )
 
     species_label = _format_species_label(proteins)
     ppi_pval_color, ppi_subtext = _format_ppi_significance(ppi_pval)
-    enrichment_subtext = _format_enrichment_subtext(enrichment_data)
+    enrichment_subtext = _format_enrichment_subtext(max_fdr)
 
-    # Prepare JSON payload
     app_data = {
         "title": title,
         "ppi": {
@@ -672,8 +744,8 @@ def build_dashboard_html(
         },
         "proteins": proteins,
         "edges": edges,
-        "enrichment": enrichment_data[:150],
-        "categories": sorted(list(categories_set)),
+        "enrichment": top_enrichment,
+        "categories": sorted(categories_set),
         "structures": structures,
         "structureSources": structure_sources,
     }
@@ -681,7 +753,7 @@ def build_dashboard_html(
         "Dashboard payload: %d protein(s), %d edge(s), %d enrichment term(s), %d structure(s) resolved",
         len(proteins),
         len(edges),
-        len(enrichment_data),
+        enrichment_count,
         len(structures),
     )
     data_json = _serialize_js_json(app_data)
@@ -703,17 +775,12 @@ def build_dashboard_html(
     --text-secondary: #475569;
     --text-muted: #64748b;
     --accent-blue: #2563eb;
-    --accent-hover: #1d4ed8;
     --badge-bg: #eff6ff;
     --badge-text: #1d4ed8;
     --card-shadow: 0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1);
     --table-header: #f1f5f9;
     --table-hover: #f8fafc;
-    --bar-bg: #dbeafe;
     --bar-fill: #3b82f6;
-    --node-fill: #3b82f6;
-    --node-stroke: #1d4ed8;
-    --edge-stroke: #94a3b8;
     --graph-bg: #f8fafc;
     --canvas-3d-bg: #0b0f19;
   }}
@@ -727,17 +794,12 @@ def build_dashboard_html(
     --text-secondary: #d1d5db;
     --text-muted: #9ca3af;
     --accent-blue: #3b82f6;
-    --accent-hover: #60a5fa;
     --badge-bg: #1e293b;
     --badge-text: #93c5fd;
     --card-shadow: 0 1px 3px 0 rgb(0 0 0 / 0.3), 0 1px 2px -1px rgb(0 0 0 / 0.2);
     --table-header: #1e293b;
     --table-hover: #26334d;
-    --bar-bg: #1e3a8a;
     --bar-fill: #60a5fa;
-    --node-fill: #60a5fa;
-    --node-stroke: #93c5fd;
-    --edge-stroke: #475569;
     --graph-bg: #111827;
     --canvas-3d-bg: #030712;
   }}
@@ -1358,7 +1420,7 @@ def build_dashboard_html(
     </div>
     <div class="metric-card">
       <div class="metric-label">Enriched Pathways</div>
-      <div class="metric-value" id="valPathways">{len(enrichment_data)}</div>
+      <div class="metric-value" id="valPathways">{enrichment_count}</div>
       <div class="metric-subtext">{html.escape(enrichment_subtext)}</div>
     </div>
   </section>
@@ -1528,6 +1590,18 @@ def build_dashboard_html(
   const themeIconSun = document.getElementById('themeIconSun');
   const themeIconMoon = document.getElementById('themeIconMoon');
 
+  function isDarkTheme() {{
+    return document.documentElement.getAttribute('data-theme') === 'dark';
+  }}
+
+  function negLog10Fdr(fdr) {{
+    return -Math.log10(Math.max(fdr, 1e-30));
+  }}
+
+  function parseGeneList(raw) {{
+    return raw ? raw.split(',').map(s => s.trim().toUpperCase()) : [];
+  }}
+
   function setTheme(isDark) {{
     if (isDark) {{
       document.documentElement.setAttribute('data-theme', 'dark');
@@ -1541,8 +1615,7 @@ def build_dashboard_html(
   }}
 
   themeToggle.addEventListener('click', () => {{
-    const currentDark = document.documentElement.getAttribute('data-theme') === 'dark';
-    setTheme(!currentDark);
+    setTheme(!isDarkTheme());
   }});
 
   // ------------------------------------------------------------------
@@ -1580,8 +1653,8 @@ def build_dashboard_html(
         row.term.toLowerCase().includes(query) ||
         (row.inputGenes && row.inputGenes.toLowerCase().includes(query));
       const matchCat = (selCat === 'ALL' || row.category === selCat);
-      const matchSelectedProtein = !selectedProteinNode || 
-        (row.inputGenes && row.inputGenes.toUpperCase().split(',').map(s => s.trim()).includes(selectedProteinNode.toUpperCase()));
+      const matchSelectedProtein = !selectedProteinNode ||
+        parseGeneList(row.inputGenes).includes(selectedProteinNode.toUpperCase());
       return matchQuery && matchCat && matchSelectedProtein;
     }});
 
@@ -1593,8 +1666,7 @@ def build_dashboard_html(
 
     filteredEnrichment.slice(0, 100).forEach(row => {{
       const tr = document.createElement('tr');
-      const negLogFdr = -Math.log10(Math.max(row.fdr, 1e-30));
-      const barWidth = Math.min(100, Math.max(8, negLogFdr * 7));
+      const barWidth = Math.min(100, Math.max(8, negLog10Fdr(row.fdr) * 7));
 
       tr.innerHTML = `
         <td><span class="category-pill">${{escapeHtml(row.category)}}</span></td>
@@ -1613,10 +1685,7 @@ def build_dashboard_html(
 
       // Cross-highlighting on hover
       tr.addEventListener('mouseenter', () => {{
-        hoveredPathwayGenes.clear();
-        if (row.inputGenes) {{
-          row.inputGenes.split(',').forEach(g => hoveredPathwayGenes.add(g.trim().toUpperCase()));
-        }}
+        hoveredPathwayGenes = new Set(parseGeneList(row.inputGenes));
         tr.classList.add('highlighted-pathway');
       }});
 
@@ -1636,22 +1705,17 @@ def build_dashboard_html(
   enrichSearch.addEventListener('input', renderEnrichmentTable);
   enrichCategory.addEventListener('change', renderEnrichmentTable);
 
-  btnViewTable.addEventListener('click', () => {{
-    btnViewTable.classList.add('active');
-    btnViewPlot.classList.remove('active');
-    enrichTableWrapper.style.display = 'block';
-    enrichPlotWrapper.style.display = 'none';
-  }});
+  function setEnrichmentView(showPlot) {{
+    btnViewTable.classList.toggle('active', !showPlot);
+    btnViewPlot.classList.toggle('active', showPlot);
+    enrichTableWrapper.style.display = showPlot ? 'none' : 'block';
+    enrichPlotWrapper.style.display = showPlot ? 'block' : 'none';
+    if (showPlot) renderBubblePlot();
+  }}
 
-  btnViewPlot.addEventListener('click', () => {{
-    btnViewPlot.classList.add('active');
-    btnViewTable.classList.remove('active');
-    enrichTableWrapper.style.display = 'none';
-    enrichPlotWrapper.style.display = 'block';
-    renderBubblePlot();
-  }});
+  btnViewTable.addEventListener('click', () => setEnrichmentView(false));
+  btnViewPlot.addEventListener('click', () => setEnrichmentView(true));
 
-  // Significance Dot / Bubble Plot
   function renderBubblePlot() {{
     const ctx = bubbleCanvas.getContext('2d');
     const dpr = window.devicePixelRatio || 1;
@@ -1664,14 +1728,14 @@ def build_dashboard_html(
     const height = rect.height;
     ctx.clearRect(0, 0, width, height);
 
-    const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+    const isDark = isDarkTheme();
     const textColor = isDark ? '#d1d5db' : '#475569';
     const gridColor = isDark ? '#374151' : '#e2e8f0';
 
     const items = filteredEnrichment.slice(0, 15);
     if (items.length === 0) return;
 
-    const maxNegLog = Math.max(...items.map(d => -Math.log10(Math.max(d.fdr, 1e-30))), 4);
+    const maxNegLog = Math.max(...items.map(d => negLog10Fdr(d.fdr)), 4);
     const maxGenes = Math.max(...items.map(d => d.geneCount), 1);
 
     const padLeft = 180;
@@ -1705,7 +1769,7 @@ def build_dashboard_html(
     // Draw Pathway Bubbles
     items.forEach((item, idx) => {{
       const y = padTop + rowStep * idx + rowStep / 2;
-      const negLog = -Math.log10(Math.max(item.fdr, 1e-30));
+      const negLog = negLog10Fdr(item.fdr);
       const x = padLeft + (negLog / maxNegLog) * chartW;
       const radius = Math.min(16, Math.max(5, (item.geneCount / maxGenes) * 16));
 
@@ -1798,8 +1862,21 @@ def build_dashboard_html(
     proteinChips.appendChild(chip);
   }});
 
+  let egoNeighbors = new Set();
+
+  function updateEgoNeighbors() {{
+    egoNeighbors = new Set();
+    if (!selectedProteinNode || !egoFocusMode) return;
+    egoNeighbors.add(selectedProteinNode);
+    links.forEach(l => {{
+      if (l.source.id === selectedProteinNode) egoNeighbors.add(l.target.id);
+      if (l.target.id === selectedProteinNode) egoNeighbors.add(l.source.id);
+    }});
+  }}
+
   function selectProtein(pname) {{
     selectedProteinNode = (selectedProteinNode === pname) ? null : pname;
+    updateEgoNeighbors();
     document.querySelectorAll('.protein-chip').forEach(c => {{
       c.classList.toggle('active-focus', c.dataset.protein === selectedProteinNode);
     }});
@@ -1821,52 +1898,42 @@ def build_dashboard_html(
         const src = nodeMap.get(e.source);
         const tgt = nodeMap.get(e.target);
         if (src && tgt) {{
-          links.push({{ ...e, source: src, target: tgt, score: e.score }});
+          links.push({{ ...e, source: src, target: tgt }});
           src.degree++;
           tgt.degree++;
         }}
       }}
     }});
 
-    // Update node radiuses based on degree
     nodes.forEach(n => {{
       n.radius = Math.max(14, Math.min(24, 14 + Math.sqrt(n.degree) * 1.8));
     }});
 
+    updateEgoNeighbors();
     activeCountsDisplay.textContent = `Showing ${{links.length}} of ${{appData.edges.length}} edges`;
   }}
 
   scoreSlider.addEventListener('input', filterEdges);
 
-  // Layout Strategies with generous spacing
+  function placeRing(ringNodes, radius) {{
+    const count = ringNodes.length;
+    if (count === 0) return;
+    ringNodes.forEach((node, i) => {{
+      const theta = (i / count) * 2 * Math.PI;
+      node.targetX = radius * Math.cos(theta);
+      node.targetY = radius * Math.sin(theta);
+    }});
+  }}
+
   function applyLayout(mode) {{
     currentLayout = mode;
-    const cx = 0;
-    const cy = 0;
-    const n = nodes.length;
-
     if (mode === 'circular') {{
-      const r = 210;
-      nodes.forEach((node, i) => {{
-        const theta = (i / n) * 2 * Math.PI;
-        node.targetX = cx + r * Math.cos(theta);
-        node.targetY = cy + r * Math.sin(theta);
-      }});
+      placeRing(nodes, 210);
     }} else if (mode === 'concentric') {{
       const sorted = [...nodes].sort((a, b) => b.degree - a.degree);
-      const inner = sorted.slice(0, Math.ceil(n * 0.35));
-      const outer = sorted.slice(Math.ceil(n * 0.35));
-
-      inner.forEach((node, i) => {{
-        const theta = (i / inner.length) * 2 * Math.PI;
-        node.targetX = cx + 105 * Math.cos(theta);
-        node.targetY = cy + 105 * Math.sin(theta);
-      }});
-      outer.forEach((node, i) => {{
-        const theta = (i / outer.length) * 2 * Math.PI;
-        node.targetX = cx + 225 * Math.cos(theta);
-        node.targetY = cy + 225 * Math.sin(theta);
-      }});
+      const splitIdx = Math.ceil(nodes.length * 0.35);
+      placeRing(sorted.slice(0, splitIdx), 105);
+      placeRing(sorted.slice(splitIdx), 225);
     }}
   }}
 
@@ -1874,6 +1941,7 @@ def build_dashboard_html(
 
   btnToggleEgo.addEventListener('click', () => {{
     egoFocusMode = !egoFocusMode;
+    updateEgoNeighbors();
     btnToggleEgo.classList.toggle('active', egoFocusMode);
   }});
 
@@ -1923,81 +1991,82 @@ def build_dashboard_html(
     resizeGraphView();
     fitGraphToView();
     if (enrichPlotWrapper.style.display === 'block') renderBubblePlot();
+    if (modal.classList.contains('active') && activeResidues.length > 0) resizeMolCanvas();
   }});
 
   btnResetView.addEventListener('click', fitGraphToView);
 
-  // Physics Simulation Step with Anti-Overlap Collision Prevention
   function simulate() {{
-    if (currentLayout === 'physics') {{
-      const kRepel = 9500;
-      const kAttract = 0.038;
-      const damping = 0.86;
-
-      // Strict Anti-Overlap & Repulsion
-      for (let i = 0; i < nodes.length; i++) {{
-        for (let j = i + 1; j < nodes.length; j++) {{
-          const a = nodes[i];
-          const b = nodes[j];
-          let dx = b.x - a.x;
-          let dy = b.y - a.y;
-          let dist = Math.sqrt(dx * dx + dy * dy) || 1;
-          const minDist = a.radius + b.radius + 32; // Guaranteed clear gap between circles
-
-          if (dist < minDist) {{
-            const overlap = (minDist - dist);
-            const fx = (dx / dist) * overlap * 0.4;
-            const fy = (dy / dist) * overlap * 0.4;
-            a.vx -= fx;
-            a.vy -= fy;
-            b.vx += fx;
-            b.vy += fy;
-          }} else if (dist < 550) {{
-            const force = kRepel / (dist * dist);
-            const fx = (dx / dist) * force;
-            const fy = (dy / dist) * force;
-            a.vx -= fx;
-            a.vy -= fy;
-            b.vx += fx;
-            b.vy += fy;
-          }}
-        }}
-      }}
-
-      // Spring Attraction with generous target spacing
-      links.forEach(l => {{
-        let dx = l.target.x - l.source.x;
-        let dy = l.target.y - l.source.y;
-        let dist = Math.sqrt(dx * dx + dy * dy) || 1;
-        const targetDist = 145 + (1 - l.score) * 95;
-        const force = (dist - targetDist) * kAttract;
-        const fx = (dx / dist) * force;
-        const fy = (dy / dist) * force;
-        l.source.vx += fx;
-        l.source.vy += fy;
-        l.target.vx -= fx;
-        l.target.vy -= fy;
-      }});
-
-      // Gentle centering gravity & integrate
-      nodes.forEach(n => {{
-        n.vx -= n.x * 0.0008;
-        n.vy -= n.y * 0.0008;
-        if (n !== draggedNode) {{
-          n.x += n.vx;
-          n.y += n.vy;
-        }}
-        n.vx *= damping;
-        n.vy *= damping;
-      }});
-    }} else {{
+    if (currentLayout !== 'physics') {{
       nodes.forEach(n => {{
         if (n !== draggedNode) {{
           n.x += (n.targetX - n.x) * 0.12;
           n.y += (n.targetY - n.y) * 0.12;
         }}
       }});
+      return;
     }}
+
+    const kRepel = 9500;
+    const kAttract = 0.038;
+    const damping = 0.86;
+    const maxRepelDistSq = 550 * 550;
+
+    // Max minDist is 24 + 24 + 32 = 80, strictly below the 550px cutoff.
+    for (let i = 0; i < nodes.length; i++) {{
+      for (let j = i + 1; j < nodes.length; j++) {{
+        const a = nodes[i];
+        const b = nodes[j];
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const distSq = dx * dx + dy * dy;
+        if (distSq >= maxRepelDistSq) continue;
+        const dist = Math.sqrt(distSq) || 1;
+        const minDist = a.radius + b.radius + 32; // Guaranteed clear gap between circles
+        const strength = dist < minDist ? (minDist - dist) * 0.4 : kRepel / (dist * dist);
+        const fx = (dx / dist) * strength;
+        const fy = (dy / dist) * strength;
+        a.vx -= fx;
+        a.vy -= fy;
+        b.vx += fx;
+        b.vy += fy;
+      }}
+    }}
+
+    links.forEach(l => {{
+      const dx = l.target.x - l.source.x;
+      const dy = l.target.y - l.source.y;
+      const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+      const targetDist = 145 + (1 - l.score) * 95;
+      const force = (dist - targetDist) * kAttract;
+      const fx = (dx / dist) * force;
+      const fy = (dy / dist) * force;
+      l.source.vx += fx;
+      l.source.vy += fy;
+      l.target.vx -= fx;
+      l.target.vy -= fy;
+    }});
+
+    nodes.forEach(n => {{
+      n.vx -= n.x * 0.0008;
+      n.vy -= n.y * 0.0008;
+      if (n !== draggedNode) {{
+        n.x += n.vx;
+        n.y += n.vy;
+      }}
+      n.vx *= damping;
+      n.vy *= damping;
+    }});
+  }}
+
+  function getNodeColors(isSelected, isPathwayHovered, isEgoMember, isDark) {{
+    const defaultFill = isDark ? '#3b82f6' : '#2563eb';
+    const mutedFill = isDark ? '#374151' : '#cbd5e1';
+    const defaultStroke = isDark ? '#93c5fd' : '#1d4ed8';
+    const fill = isSelected ? '#f59e0b' : (isEgoMember ? defaultFill : mutedFill);
+    const stroke = isSelected ? '#ffffff' : (isPathwayHovered ? '#f59e0b' : defaultStroke);
+    const label = (isEgoMember || isSelected) ? '#ffffff' : (isDark ? '#9ca3af' : '#64748b');
+    return {{ fill, stroke, label }};
   }}
 
   // Graph Render Loop with Cross-Highlighting
@@ -2010,22 +2079,9 @@ def build_dashboard_html(
     ctx.translate(transform.x, transform.y);
     ctx.scale(transform.scale, transform.scale);
 
-    const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+    const isDark = isDarkTheme();
     const edgeDefaultColor = isDark ? 'rgba(148, 163, 184, 0.65)' : 'rgba(100, 116, 139, 0.65)';
-    const nodeFill = isDark ? '#3b82f6' : '#2563eb';
-    const nodeStroke = isDark ? '#93c5fd' : '#1d4ed8';
 
-    // Compute active interactors for Ego focus
-    const egoNeighbors = new Set();
-    if (selectedProteinNode && egoFocusMode) {{
-      egoNeighbors.add(selectedProteinNode);
-      links.forEach(l => {{
-        if (l.source.id === selectedProteinNode) egoNeighbors.add(l.target.id);
-        if (l.target.id === selectedProteinNode) egoNeighbors.add(l.source.id);
-      }});
-    }}
-
-    // Draw interaction connection lines (edges)
     links.forEach(link => {{
       const isIncidentToFocus = (selectedProteinNode && (link.source.id === selectedProteinNode || link.target.id === selectedProteinNode));
       const isVisibleInEgo = !selectedProteinNode || !egoFocusMode || isIncidentToFocus;
@@ -2035,7 +2091,7 @@ def build_dashboard_html(
       ctx.lineTo(link.target.x, link.target.y);
 
       if (isIncidentToFocus) {{
-        ctx.strokeStyle = '#f59e0b'; // Glowing Amber for active node's connections
+        ctx.strokeStyle = '#f59e0b';
         ctx.lineWidth = Math.max(2.5, link.score * 4.5);
       }} else if (isVisibleInEgo) {{
         ctx.strokeStyle = edgeDefaultColor;
@@ -2047,14 +2103,13 @@ def build_dashboard_html(
       ctx.stroke();
     }});
 
-    // Draw nodes
     const now = Date.now() / 300.0;
     nodes.forEach(n => {{
       const isSelected = (n.id === selectedProteinNode);
       const isPathwayHovered = hoveredPathwayGenes.has(n.id.toUpperCase());
       const isEgoMember = !egoFocusMode || !selectedProteinNode || egoNeighbors.has(n.id);
+      const colors = getNodeColors(isSelected, isPathwayHovered, isEgoMember, isDark);
 
-      // Pulsing halo if member of hovered pathway in enrichment table
       if (isPathwayHovered) {{
         ctx.beginPath();
         const pulseR = n.radius + 6 + Math.sin(now) * 3;
@@ -2065,14 +2120,13 @@ def build_dashboard_html(
 
       ctx.beginPath();
       ctx.arc(n.x, n.y, n.radius, 0, Math.PI * 2);
-      ctx.fillStyle = isSelected ? '#f59e0b' : (isEgoMember ? nodeFill : (isDark ? '#374151' : '#cbd5e1'));
+      ctx.fillStyle = colors.fill;
       ctx.fill();
-      ctx.strokeStyle = isSelected ? '#ffffff' : (isPathwayHovered ? '#f59e0b' : nodeStroke);
+      ctx.strokeStyle = colors.stroke;
       ctx.lineWidth = isSelected || isPathwayHovered ? 3 : 2;
       ctx.stroke();
 
-      // Centered Label inside Node
-      ctx.fillStyle = isEgoMember || isSelected ? '#ffffff' : (isDark ? '#9ca3af' : '#64748b');
+      ctx.fillStyle = colors.label;
       ctx.font = '700 10.5px system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
@@ -2085,7 +2139,6 @@ def build_dashboard_html(
     requestAnimationFrame(draw);
   }}
 
-  // Mouse / Drag Interactions
   function getMousePos(e) {{
     const rect = canvas.getBoundingClientRect();
     return {{
@@ -2096,13 +2149,13 @@ def build_dashboard_html(
     }};
   }}
 
+  function findNodeAt(pos) {{
+    return nodes.find(n => Math.hypot(n.x - pos.x, n.y - pos.y) <= n.radius);
+  }}
+
   canvas.addEventListener('mousedown', (e) => {{
     const pos = getMousePos(e);
-    draggedNode = nodes.find(n => {{
-      const dx = n.x - pos.x;
-      const dy = n.y - pos.y;
-      return Math.sqrt(dx * dx + dy * dy) <= n.radius;
-    }});
+    draggedNode = findNodeAt(pos);
 
     if (!draggedNode) {{
       isPanning = true;
@@ -2136,13 +2189,8 @@ def build_dashboard_html(
   }}, {{ passive: false }});
 
   canvas.addEventListener('click', (e) => {{
-    const pos = getMousePos(e);
-    const clicked = nodes.find(n => {{
-      const dx = n.x - pos.x;
-      const dy = n.y - pos.y;
-      return Math.sqrt(dx * dx + dy * dy) <= n.radius;
-    }});
-    if (clicked && clicked.data) {{
+    const clicked = findNodeAt(getMousePos(e));
+    if (clicked) {{
       selectProtein(clicked.id);
       showProteinModal(clicked.data);
     }}
@@ -2165,9 +2213,13 @@ def build_dashboard_html(
   const structureSourceNote = document.getElementById('structureSourceNote');
   const plddtLegend = document.getElementById('plddtLegend');
 
+  const HYDROPHOBIC_RESIDUES = new Set(['ALA', 'VAL', 'ILE', 'LEU', 'MET', 'PHE', 'TYR', 'TRP']);
   let molCtx = mol3dCanvas.getContext('2d');
   let currentProtein = null;
   let activeResidues = []; // [[x, y, z, plddt, resName, resNum], ...]
+  let activeMaxDist = 0;
+  let lastProjected = [];
+  let molCanvasSize = {{ width: 0, height: 0, dpr: 1 }};
   let rotX = 0.3;
   let rotY = 0.5;
   let molZoom = 1.0;
@@ -2175,8 +2227,15 @@ def build_dashboard_html(
   let isMolDragging = false;
   let lastMouseMol = {{ x: 0, y: 0 }};
   let highlightedDomainRange = null; // [start, end]
-  let hoveredResidueInfo = null;
   let molAnimFrame = null;
+  let molLoadTimer = null;
+
+  function stopMolAnimation() {{
+    if (molAnimFrame !== null) {{
+      cancelAnimationFrame(molAnimFrame);
+      molAnimFrame = null;
+    }}
+  }}
 
   // Modal Tabs
   document.querySelectorAll('.modal-tab-btn').forEach(btn => {{
@@ -2188,6 +2247,9 @@ def build_dashboard_html(
       if (targetPane) targetPane.classList.add('active');
       if (btn.dataset.tab === 'tab3D') {{
         resizeMolCanvas();
+        if (activeResidues.length > 0 && molAnimFrame === null) render3DMolecule();
+      }} else {{
+        stopMolAnimation();
       }}
     }});
   }});
@@ -2195,84 +2257,68 @@ def build_dashboard_html(
   function resizeMolCanvas() {{
     const rect = mol3dCanvas.parentElement.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
-    mol3dCanvas.width = Math.round(rect.width * dpr);
-    mol3dCanvas.height = Math.round(rect.height * dpr);
-  }}
-
-
-  // Color mappings
-  function getResidueColor(res, colorScheme, isHighlighted) {{
-    if (isHighlighted) {{
-      return '#f59e0b'; // Gold Glow for highlighted domain
-    }}
-    const [x, y, z, plddt, resName, resNum] = res;
-
-    if (colorScheme === 'plddt') {{
-      if (plddt >= 90) return '#0053D6'; // Deep blue
-      if (plddt >= 70) return '#65CBF3'; // Sky blue
-      if (plddt >= 50) return '#FFDB13'; // Yellow
-      return '#FF7D45'; // Orange
-    }} else if (colorScheme === 'spectrum') {{
-      const t = resNum / (activeResidues.length || 1);
-      const hue = (1 - t) * 240; // Blue to Red
-      return `hsl(${{hue}}, 85%, 55%)`;
-    }} else if (colorScheme === 'ss') {{
-      const mod = Math.floor(resNum / 18) % 3;
-      if (mod === 0) return '#ec4899'; // Helix: Pink/Magenta
-      if (mod === 1) return '#eab308'; // Sheet: Yellow/Gold
-      return '#06b6d4'; // Loop: Cyan
-    }} else if (colorScheme === 'hydro') {{
-      const hydrophobic = ['ALA', 'VAL', 'ILE', 'LEU', 'MET', 'PHE', 'TYR', 'TRP'];
-      return hydrophobic.includes(resName) ? '#f97316' : '#38bdf8';
-    }}
-    return '#3b82f6';
-  }}
-
-  // 3D Projection Engine with True Perspective
-  function project3D(x, y, z, width, height, scale) {{
-    const cosY = Math.cos(rotY), sinY = Math.sin(rotY);
-    const cosX = Math.cos(rotX), sinX = Math.sin(rotX);
-
-    // Rotate around Y
-    const x1 = x * cosY + z * sinY;
-    const y1 = y;
-    const z1 = -x * sinY + z * cosY;
-
-    // Rotate around X
-    const x2 = x1;
-    const y2 = y1 * cosX - z1 * sinX;
-    const z2 = y1 * sinX + z1 * cosX;
-
-    // Perspective projection
-    const fov = 450;
-    const cameraDist = 280;
-    const perspective = fov / (fov + z2 + cameraDist);
-    const projX = (width / 2) + x2 * perspective * scale * molZoom;
-    const projY = (height / 2) + y2 * perspective * scale * molZoom;
-
-    return {{ x: projX, y: projY, z: z2, p: perspective }};
-  }}
-
-  // Razor-Sharp High-DPI 3D Rendering Loop
-  function render3DMolecule() {{
-    const rect = mol3dCanvas.parentElement.getBoundingClientRect();
-    const width = rect.width;
-    const height = rect.height;
-    const dpr = window.devicePixelRatio || 1;
-
-    // Guarantee native high-DPI backing store resolution
-    const targetW = Math.round(width * dpr);
-    const targetH = Math.round(height * dpr);
+    molCanvasSize = {{ width: rect.width, height: rect.height, dpr }};
+    const targetW = Math.round(rect.width * dpr);
+    const targetH = Math.round(rect.height * dpr);
     if (mol3dCanvas.width !== targetW || mol3dCanvas.height !== targetH) {{
       mol3dCanvas.width = targetW;
       mol3dCanvas.height = targetH;
     }}
+  }}
+
+  function getResidueColor(res, colorScheme, isHighlighted) {{
+    if (isHighlighted) return '#f59e0b';
+    const [, , , plddt, resName, resNum] = res;
+
+    if (colorScheme === 'plddt') {{
+      if (plddt >= 90) return '#0053D6';
+      if (plddt >= 70) return '#65CBF3';
+      if (plddt >= 50) return '#FFDB13';
+      return '#FF7D45';
+    }}
+    if (colorScheme === 'spectrum') {{
+      const t = resNum / (activeResidues.length || 1);
+      return `hsl(${{(1 - t) * 240}}, 85%, 55%)`;
+    }}
+    if (colorScheme === 'ss') {{
+      // Fixed 18-residue periodic banding heuristic (not computed DSSP assignment).
+      const mod = Math.floor(resNum / 18) % 3;
+      if (mod === 0) return '#ec4899';
+      if (mod === 1) return '#eab308';
+      return '#06b6d4';
+    }}
+    if (colorScheme === 'hydro') {{
+      return HYDROPHOBIC_RESIDUES.has(resName) ? '#f97316' : '#38bdf8';
+    }}
+    return '#3b82f6';
+  }}
+
+  function strokeBackbone(projected, getColor, widthScale) {{
+    for (let i = 0; i < projected.length - 1; i++) {{
+      const p1 = projected[i];
+      const p2 = projected[i + 1];
+      molCtx.beginPath();
+      molCtx.moveTo(p1.x, p1.y);
+      molCtx.lineTo(p2.x, p2.y);
+      molCtx.strokeStyle = getColor(p1);
+      molCtx.lineWidth = widthScale * p1.p * molZoom;
+      molCtx.stroke();
+    }}
+  }}
+
+  function render3DMolecule() {{
+    if (molCanvasSize.width === 0 || molCanvasSize.height === 0) {{
+      resizeMolCanvas();
+    }}
+    const {{ width, height, dpr }} = molCanvasSize;
 
     molCtx.save();
     molCtx.clearRect(0, 0, mol3dCanvas.width, mol3dCanvas.height);
     molCtx.scale(dpr, dpr);
 
     if (activeResidues.length === 0) {{
+      lastProjected = [];
+      molAnimFrame = null;
       molCtx.restore();
       return;
     }}
@@ -2281,53 +2327,45 @@ def build_dashboard_html(
       rotY += 0.007;
     }}
 
-    // Auto-fit bounding scale
-    const baseScale = getMolBaseScale(width, height);
+    const baseScale = Math.min(width, height) / (activeMaxDist * 2.35 || 110);
+    const cosY = Math.cos(rotY), sinY = Math.sin(rotY);
+    const cosX = Math.cos(rotX), sinX = Math.sin(rotX);
+    const halfW = width / 2;
+    const halfH = height / 2;
+    const zoomScale = baseScale * molZoom;
+    const colorScheme = molColorSelect.value;
 
-    // Project all residues
     const projected = activeResidues.map(r => {{
-      const proj = project3D(r[0], r[1], r[2], width, height, baseScale);
-      const isDomainHigh = highlightedDomainRange && 
-        (r[5] >= highlightedDomainRange[0] && r[5] <= highlightedDomainRange[1]);
+      const [x, y, z, , , resNum] = r;
+      const x1 = x * cosY + z * sinY;
+      const z1 = -x * sinY + z * cosY;
+      const y2 = y * cosX - z1 * sinX;
+      const z2 = y * sinX + z1 * cosX;
+      const perspective = 450 / (730 + z2);
+      const isDomainHigh = Boolean(
+        highlightedDomainRange && resNum >= highlightedDomainRange[0] && resNum <= highlightedDomainRange[1]
+      );
       return {{
-        ...proj,
+        x: halfW + x1 * perspective * zoomScale,
+        y: halfH + y2 * perspective * zoomScale,
+        z: z2,
+        p: perspective,
         raw: r,
-        color: getResidueColor(r, molColorSelect.value, isDomainHigh),
-        isDomainHigh: isDomainHigh,
+        color: getResidueColor(r, colorScheme, isDomainHigh),
+        isDomainHigh,
       }};
     }});
+    lastProjected = projected;
 
     const style = molStyleSelect.value;
 
     if (style === 'ribbon' || style === 'cartoon') {{
-      // 1. Dark depth outline for crisp contrast
       molCtx.lineCap = 'round';
       molCtx.lineJoin = 'round';
+      const isCartoon = style === 'cartoon';
+      strokeBackbone(projected, () => 'rgba(15, 23, 42, 0.75)', isCartoon ? 7.5 : 5.0);
+      strokeBackbone(projected, p1 => p1.color, isCartoon ? 5.5 : 3.8);
 
-      for (let i = 0; i < projected.length - 1; i++) {{
-        const p1 = projected[i];
-        const p2 = projected[i + 1];
-        molCtx.beginPath();
-        molCtx.moveTo(p1.x, p1.y);
-        molCtx.lineTo(p2.x, p2.y);
-        molCtx.strokeStyle = 'rgba(15, 23, 42, 0.75)';
-        molCtx.lineWidth = (style === 'cartoon' ? 7.5 : 5.0) * p1.p * molZoom;
-        molCtx.stroke();
-      }}
-
-      // 2. Sharp foreground ribbon with solid vibrant color
-      for (let i = 0; i < projected.length - 1; i++) {{
-        const p1 = projected[i];
-        const p2 = projected[i + 1];
-        molCtx.beginPath();
-        molCtx.moveTo(p1.x, p1.y);
-        molCtx.lineTo(p2.x, p2.y);
-        molCtx.strokeStyle = p1.isDomainHigh ? '#f59e0b' : p1.color;
-        molCtx.lineWidth = (style === 'cartoon' ? 5.5 : 3.8) * p1.p * molZoom;
-        molCtx.stroke();
-      }}
-
-      // 3. Crisp residue vertex beads
       projected.forEach((p, idx) => {{
         if (idx % 2 === 0 || p.isDomainHigh) {{
           molCtx.beginPath();
@@ -2336,32 +2374,17 @@ def build_dashboard_html(
           molCtx.fill();
         }}
       }});
-    }}
-
-    // Sort spheres by depth Z (painter's algorithm)
-    const sortedSpheres = [...projected].sort((a, b) => a.z - b.z);
-
-    if (style === 'ballstick' || style === 'spacefill') {{
-      // Draw connector bonds first
+    }} else if (style === 'ballstick' || style === 'spacefill') {{
       if (style === 'ballstick') {{
-        for (let i = 0; i < projected.length - 1; i++) {{
-          const p1 = projected[i];
-          const p2 = projected[i + 1];
-          molCtx.beginPath();
-          molCtx.moveTo(p1.x, p1.y);
-          molCtx.lineTo(p2.x, p2.y);
-          molCtx.strokeStyle = 'rgba(100, 116, 139, 0.85)';
-          molCtx.lineWidth = 2.4 * p1.p * molZoom;
-          molCtx.stroke();
-        }}
+        strokeBackbone(projected, () => 'rgba(100, 116, 139, 0.85)', 2.4);
       }}
 
+      // Sort spheres by depth Z (painter's algorithm).
+      const sortedSpheres = [...projected].sort((a, b) => a.z - b.z);
       const sphereRadiusBase = (style === 'spacefill' ? 6.5 : 4.0);
 
       sortedSpheres.forEach(p => {{
         const r = Math.max(2.5, sphereRadiusBase * p.p * molZoom * (p.isDomainHigh ? 1.35 : 1.0));
-        
-        // High-contrast 3D Sphere Shading with Specular Glint
         const grad = molCtx.createRadialGradient(p.x - r * 0.35, p.y - r * 0.35, r * 0.08, p.x, p.y, r);
         grad.addColorStop(0, '#ffffff');
         grad.addColorStop(0.25, p.color);
@@ -2372,8 +2395,6 @@ def build_dashboard_html(
         molCtx.arc(p.x, p.y, r, 0, Math.PI * 2);
         molCtx.fillStyle = grad;
         molCtx.fill();
-
-        // Sharp edge rim
         molCtx.strokeStyle = p.isDomainHigh ? '#ffffff' : 'rgba(15, 23, 42, 0.6)';
         molCtx.lineWidth = p.isDomainHigh ? 1.8 : 0.75;
         molCtx.stroke();
@@ -2385,7 +2406,7 @@ def build_dashboard_html(
     molAnimFrame = requestAnimationFrame(render3DMolecule);
   }}
 
-  // 3D Canvas Mouse & Touch Interaction
+  // 3D Canvas Mouse & Wheel Interaction
   mol3dCanvas.addEventListener('mousedown', (e) => {{
     isMolDragging = true;
     lastMouseMol = {{ x: e.clientX, y: e.clientY }};
@@ -2423,18 +2444,6 @@ def build_dashboard_html(
     document.querySelectorAll('.domain-segment').forEach(s => s.classList.remove('active-highlight'));
   }});
 
-  molStyleSelect.addEventListener('change', () => {{}});
-  molColorSelect.addEventListener('change', () => {{}});
-
-  function getMolBaseScale(width, height) {{
-    let maxDist = 0;
-    activeResidues.forEach(r => {{
-      const d = Math.sqrt(r[0]*r[0] + r[1]*r[1] + r[2]*r[2]);
-      if (d > maxDist) maxDist = d;
-    }});
-    return Math.min(width, height) / (maxDist * 2.35 || 110);
-  }}
-
   // Tooltip Residue Inspection
   mol3dCanvas.addEventListener('mousemove', (e) => {{
     const rect = mol3dCanvas.getBoundingClientRect();
@@ -2444,13 +2453,11 @@ def build_dashboard_html(
     let nearest = null;
     let minDist = 14;
 
-    const baseScale = getMolBaseScale(rect.width, rect.height);
-    activeResidues.forEach(r => {{
-      const proj = project3D(r[0], r[1], r[2], rect.width, rect.height, baseScale);
+    lastProjected.forEach(proj => {{
       const dist = Math.hypot(proj.x - mouseX, proj.y - mouseY);
       if (dist < minDist) {{
         minDist = dist;
-        nearest = r;
+        nearest = proj.raw;
       }}
     }});
 
@@ -2458,7 +2465,7 @@ def build_dashboard_html(
       molTooltip.style.display = 'block';
       molTooltip.style.left = `${{mouseX + 12}}px`;
       molTooltip.style.top = `${{mouseY + 12}}px`;
-      const metricLabel = ((appData.structureSources || {{}})[(currentProtein || {{}}).preferredName] === 'alphafold') ? 'pLDDT' : 'B-factor';
+      const metricLabel = appData.structureSources[currentProtein.preferredName] === 'alphafold' ? 'pLDDT' : 'B-factor';
       molTooltip.innerHTML = `<strong>${{escapeHtml(nearest[4])}} ${{escapeHtml(nearest[5])}}</strong> (${{escapeHtml(metricLabel)}}: ${{escapeHtml(nearest[3])}})`;
     }} else {{
       molTooltip.style.display = 'none';
@@ -2469,12 +2476,13 @@ def build_dashboard_html(
   function loadProtein3D(protein) {{
     currentProtein = protein;
     highlightedDomainRange = null;
+    lastProjected = [];
 
-    // 1. Coordinates come exclusively from structures resolved at build time.
-    //    Nothing is synthesized: if no structure was retrieved we say so.
-    const resolved = (appData.structures && appData.structures[protein.preferredName]) || null;
-    const source = (appData.structureSources && appData.structureSources[protein.preferredName]) || '';
-    activeResidues = resolved || [];
+    // Coordinates come exclusively from structures resolved at build time.
+    // Nothing is synthesized: if no structure was retrieved we say so.
+    const source = appData.structureSources[protein.preferredName] || '';
+    activeResidues = appData.structures[protein.preferredName] || [];
+    activeMaxDist = activeResidues.reduce((max, [x, y, z]) => Math.max(max, Math.hypot(x, y, z)), 0);
 
     if (activeResidues.length > 0) {{
       mol3dCanvas.style.display = 'block';
@@ -2498,70 +2506,48 @@ def build_dashboard_html(
       molEmptyState.style.display = 'flex';
     }}
 
-    // 2. Render Domain Architecture Track
     renderDomainTrack(protein);
-
-    // 3. Reset 3D Canvas
-    if (molAnimFrame) cancelAnimationFrame(molAnimFrame);
+    stopMolAnimation();
     if (activeResidues.length > 0) {{
       resizeMolCanvas();
       render3DMolecule();
     }}
   }}
 
-  // Interactive Domain Track
   function renderDomainTrack(protein) {{
-    const seqLen = protein.seqLength || 0;
-    const domainList = protein.domainList || [];
-
-    if (!seqLen || domainList.length === 0) {{
-      domainTrackBox.innerHTML = `
-        <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.85rem;">
-          <strong>Protein Architecture & Functional Domains</strong>
-          <span style="font-size:0.75rem;color:var(--text-muted);">
-            ${{seqLen ? 'Sequence Length: ' + seqLen + ' aa' : 'Sequence length unavailable'}}
-          </span>
-        </div>
-        <div style="font-size:0.8rem;color:var(--text-muted);padding:0.5rem 0;">
+    const seqLen = protein.seqLength;
+    const domainList = protein.domainList;
+    const hasDomains = Boolean(seqLen && domainList.length > 0);
+    const lengthLabel = seqLen ? `Sequence Length: ${{seqLen}} aa` : 'Sequence length unavailable';
+    const metaIds = `UniProt: <code>${{escapeHtml(protein.uniprotId || '—')}}</code> | PDB: <code>${{escapeHtml(protein.pdbId || '—')}}</code>`;
+    const bodyHtml = hasDomains
+      ? `<div class="domain-track-bar" id="domainTrackBar">${{domainList.map(d => {{
+          const leftPct = ((d.start - 1) / seqLen) * 100;
+          const widthPct = Math.max(3, ((d.end - d.start + 1) / seqLen) * 100);
+          return `
+            <div class="domain-segment" data-start="${{d.start}}" data-end="${{d.end}}"
+                 style="left:${{leftPct}}%;width:${{widthPct}}%;background:${{d.color}};"
+                 title="${{escapeHtml(d.name)}} (${{d.start}}-${{d.end}})">
+              ${{escapeHtml(d.name)}}
+            </div>`;
+        }}).join('')}}</div>
+        <div style="font-size:0.75rem;color:var(--text-secondary);display:flex;justify-content:space-between;align-items:center;">
+          <span>Domains from UniProt. Click or hover domain chips to highlight on the 3D structure.</span>
+          <span>${{metaIds}}</span>
+        </div>`
+      : `<div style="font-size:0.8rem;color:var(--text-muted);padding:0.5rem 0;">
           No UniProt domain annotation was resolved for ${{escapeHtml(protein.preferredName)}}.
         </div>
-        <div style="font-size:0.75rem;color:var(--text-secondary);">
-          UniProt: <code>${{escapeHtml(protein.uniprotId || '—')}}</code> |
-          PDB: <code>${{escapeHtml(protein.pdbId || '—')}}</code>
-        </div>
-      `;
-      return;
-    }}
+        <div style="font-size:0.75rem;color:var(--text-secondary);">${{metaIds}}</div>`;
 
-    let domainsHtml = `
+    domainTrackBox.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.85rem;">
         <strong>Protein Architecture & Functional Domains</strong>
-        <span style="font-size:0.75rem;color:var(--text-muted);">Sequence Length: ${{seqLen}} aa</span>
+        <span style="font-size:0.75rem;color:var(--text-muted);">${{lengthLabel}}</span>
       </div>
-      <div class="domain-track-bar" id="domainTrackBar">
+      ${{bodyHtml}}
     `;
-
-    domainList.forEach((d, idx) => {{
-      const leftPct = ((d.start - 1) / seqLen) * 100;
-      const widthPct = Math.max(3, ((d.end - d.start + 1) / seqLen) * 100);
-      domainsHtml += `
-        <div class="domain-segment" data-start="${{d.start}}" data-end="${{d.end}}" 
-             style="left:${{leftPct}}%;width:${{widthPct}}%;background:${{d.color}};"
-             title="${{escapeHtml(d.name)}} (${{d.start}}-${{d.end}})">
-          ${{escapeHtml(d.name)}}
-        </div>
-      `;
-    }});
-
-    domainsHtml += `
-      </div>
-      <div style="font-size:0.75rem;color:var(--text-secondary);display:flex;justify-content:space-between;align-items:center;">
-        <span>Domains from UniProt. Click or hover domain chips to highlight on the 3D structure.</span>
-        <span>UniProt: <code>${{escapeHtml(protein.uniprotId || '—')}}</code> | PDB: <code>${{escapeHtml(protein.pdbId || '—')}}</code></span>
-      </div>
-    `;
-
-    domainTrackBox.innerHTML = domainsHtml;
+    if (!hasDomains) return;
 
     // Attach domain highlight listeners
     document.querySelectorAll('.domain-segment').forEach(seg => {{
@@ -2594,33 +2580,33 @@ def build_dashboard_html(
     modalTitle.textContent = `${{protein.preferredName}} (${{protein.taxonName || 'Taxon ' + protein.ncbiTaxonId}})`;
     modal.classList.add('active');
 
-    // 1. Initialize 3D on next frame
-    setTimeout(() => {{
+    if (molLoadTimer !== null) clearTimeout(molLoadTimer);
+    molLoadTimer = setTimeout(() => {{
+      molLoadTimer = null;
       loadProtein3D(protein);
     }}, 20);
 
-    // 2. Evidence Tab & Radar Polar Breakdown
+    // Evidence Tab: direct partner subscores
     const evidenceBox = document.getElementById('evidenceContent');
     const partnerEdges = appData.edges.filter(
       e => e.score >= minConfidenceScore && (e.source === protein.preferredName || e.target === protein.preferredName)
     );
-    
-    let edgesHtml = `
-      <div style="display:flex;justify-content:space-between;align-items:center;">
+    const edgeParts = [
+      `<div style="display:flex;justify-content:space-between;align-items:center;">
         <strong>Direct STRING Interacting Partners (${{partnerEdges.length}})</strong>
         <span class="category-pill">${{escapeHtml(protein.preferredName)}} Ego-Network</span>
-      </div>
-    `;
+      </div>`,
+    ];
 
     if (partnerEdges.length === 0) {{
-      edgesHtml += `<p style="color:var(--text-muted);font-size:0.85rem;">No direct interactions meeting current score threshold.</p>`;
+      edgeParts.push(`<p style="color:var(--text-muted);font-size:0.85rem;">No direct interactions meeting current score threshold.</p>`);
     }} else {{
-      edgesHtml += `
-        <div style="max-height:260px;overflow-y:auto;border:1px solid var(--border-color);border-radius:0.375rem;padding:0.5rem;display:flex;flex-direction:column;gap:0.5rem;">
-      `;
+      edgeParts.push(
+        `<div style="max-height:260px;overflow-y:auto;border:1px solid var(--border-color);border-radius:0.375rem;padding:0.5rem;display:flex;flex-direction:column;gap:0.5rem;">`
+      );
       partnerEdges.forEach(e => {{
         const neighbor = (e.source === protein.preferredName) ? e.target : e.source;
-        edgesHtml += `
+        edgeParts.push(`
           <div style="display:flex;justify-content:space-between;align-items:center;padding:0.4rem 0.6rem;background:var(--bg-secondary);border-radius:0.375rem;font-size:0.85rem;">
             <strong>${{escapeHtml(neighbor)}}</strong>
             <div style="display:flex;gap:0.6rem;font-family:monospace;font-size:0.75rem;align-items:center;">
@@ -2630,18 +2616,17 @@ def build_dashboard_html(
               <span title="Text Mining Evidence" style="color:var(--text-muted);">Text: ${{e.tscore.toFixed(2)}}</span>
             </div>
           </div>
-        `;
+        `);
       }});
-      edgesHtml += `</div>`;
+      edgeParts.push(`</div>`);
     }}
-    evidenceBox.innerHTML = edgesHtml;
+    evidenceBox.innerHTML = edgeParts.join('');
 
-    // 3. Info Tab
     const infoBox = document.getElementById('infoContent');
-    const encStringId = escapeHtml(encodeURIComponent(protein.stringId || ''));
-    const encPrefName = escapeHtml(encodeURIComponent(protein.preferredName || ''));
+    const encStringId = escapeHtml(encodeURIComponent(protein.stringId));
+    const encPrefName = escapeHtml(encodeURIComponent(protein.preferredName));
     const rcsbReq = escapeHtml(encodeURIComponent(JSON.stringify({{
-      query: {{ type: 'terminal', service: 'text', parameters: {{ value: protein.preferredName || '' }} }},
+      query: {{ type: 'terminal', service: 'text', parameters: {{ value: protein.preferredName }} }},
       return_type: 'entry'
     }})));
     infoBox.innerHTML = `
@@ -2665,16 +2650,18 @@ def build_dashboard_html(
     `;
   }}
 
-  closeModal.addEventListener('click', () => {{
+  function hideProteinModal() {{
     modal.classList.remove('active');
-    if (molAnimFrame) cancelAnimationFrame(molAnimFrame);
-  }});
-
-  modal.addEventListener('click', (e) => {{
-    if (e.target === modal) {{
-      modal.classList.remove('active');
-      if (molAnimFrame) cancelAnimationFrame(molAnimFrame);
+    if (molLoadTimer !== null) {{
+      clearTimeout(molLoadTimer);
+      molLoadTimer = null;
     }}
+    stopMolAnimation();
+  }}
+
+  closeModal.addEventListener('click', hideProteinModal);
+  modal.addEventListener('click', (e) => {{
+    if (e.target === modal) hideProteinModal();
   }});
 
   function escapeHtml(str) {{

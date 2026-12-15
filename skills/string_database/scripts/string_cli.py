@@ -21,6 +21,7 @@ Adheres to Science Skill standards:
 import argparse
 import contextlib
 import csv
+import heapq
 import json
 import logging
 import math
@@ -28,7 +29,7 @@ import os
 import sys
 import time
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, TypeVar
 from urllib.parse import urlencode, urlsplit
 
 from polite_http.http_client import HttpClient, HttpError
@@ -44,6 +45,20 @@ EXIT_ERROR = 1
 EXIT_USAGE = 2
 
 LOGGER = logging.getLogger("string_cli")
+_LOG_FORMAT = "%(asctime)s %(levelname)-8s %(name)s: %(message)s"
+_TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+_TABULAR_FORMATS = ("tsv", "json")
+_NETWORK_TYPES = ("functional", "physical")
+_POLL_INITIAL_INTERVAL = 3.0
+_POLL_BACKOFF_FACTOR = 1.5
+_POLL_MAX_INTERVAL = 10.0
+_POLL_REQUEST_CAP = 30.0
+_SINGLE_STATUS_TIMEOUT_CAP = 60.0
+_POLL_MAX_CONSECUTIVE_ERRORS = 5
+_JOB_STATUS_SUCCESS = "success"
+_JOB_STATUS_ERRORS = frozenset({"failed", "error"})
+
+_T = TypeVar("_T")
 
 # Built-in Top 20 Model Organisms
 MODEL_ORGANISMS = [
@@ -86,11 +101,12 @@ def _configure_stdio() -> None:
     """Reconfigure stdout/stderr for UTF-8 with replacement so narrow consoles never crash."""
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
-        if callable(reconfigure):
-            try:
-                reconfigure(encoding="utf-8", errors="replace")
-            except (OSError, ValueError):
-                pass
+        if not callable(reconfigure):
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
 
 
 def configure_logging(verbosity: str = "INFO") -> None:
@@ -100,27 +116,20 @@ def configure_logging(verbosity: str = "INFO") -> None:
     machine-consumable result lines so the CLI composes cleanly in pipelines.
     """
     key = str(verbosity).strip().upper()
-    if key not in _VALID_LOG_LEVELS:
-        logging.basicConfig(
-            level=logging.ERROR,
-            format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
-            stream=sys.stderr,
-            force=True,
-        )
+    level = _VALID_LOG_LEVELS.get(key)
+    logging.basicConfig(
+        level=level if level is not None else logging.ERROR,
+        format=_LOG_FORMAT,
+        stream=sys.stderr,
+        force=True,
+    )
+    if level is None:
         LOGGER.error(
             "Invalid log level %r (from --log-level or STRING_CLI_LOG_LEVEL); expected one of: %s",
             verbosity,
             ", ".join(_VALID_LOG_LEVELS),
         )
         sys.exit(EXIT_USAGE)
-
-    level = _VALID_LOG_LEVELS[key]
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
-        stream=sys.stderr,
-        force=True,
-    )
     logging.getLogger("dashboard_builder").setLevel(level)
 
 
@@ -136,19 +145,15 @@ def emit(message: str) -> None:
 
 def ensure_license_check() -> None:
     """Verify license tracking file exists, creating it if missing."""
-    license_paths = [
-        os.path.join(os.getcwd(), ".licenses", "string_database_LICENSE.txt"),
-        os.path.join(os.path.dirname(__file__), "..", "..", "..", ".licenses", "string_database_LICENSE.txt"),
-    ]
-    target_path = license_paths[0]
-    for path in license_paths:
-        if os.path.isfile(path):
-            return
+    fallback_path = os.path.join(os.path.dirname(__file__), "..", "..", "..", ".licenses", "string_database_LICENSE.txt")
+    target_path = os.path.join(os.getcwd(), ".licenses", "string_database_LICENSE.txt")
+    if os.path.isfile(fallback_path):
+        return
 
     try:
         os.makedirs(os.path.dirname(target_path), exist_ok=True)
         now_utc = datetime.now(timezone.utc).isoformat()
-        with open(target_path, "w", encoding="utf-8") as f:
+        with open(target_path, "x", encoding="utf-8") as f:
             f.write(
                 f"STRING Database Terms of Access\n"
                 f"URL: https://string-db.org/cgi/access\n"
@@ -159,14 +164,18 @@ def ensure_license_check() -> None:
         LOGGER.info(
             "License terms available at https://string-db.org/cgi/access. Logged to %s", target_path
         )
+    except FileExistsError:
+        return
     except OSError as exc:
         LOGGER.warning("Could not write license file %s: %s", target_path, exc)
 
 
-def get_http_client(*, timeout: float = 60.0, max_retries: int = 5) -> HttpClient:
-    """Initialize rate-limited HTTP client."""
+def get_http_client(
+    *, base_url: str = STRING_BASE_URL, timeout: float = 60.0, max_retries: int = 5
+) -> HttpClient:
+    """Create a fresh rate-limited HTTP client."""
     return HttpClient(
-        base_url=STRING_BASE_URL,
+        base_url=base_url,
         qps=RATE_LIMIT_QPS,
         user_agent=CALLER_IDENTITY,
         max_retries=max_retries,
@@ -191,6 +200,56 @@ STRING_TSV_HEADERS = frozenset(
 )
 
 
+def _iter_tsv_rows(filepath: str) -> Iterator[Tuple[int, List[str]]]:
+    """Yield ``(line_number, columns)`` for non-blank, non-comment TSV rows."""
+    with open(filepath, "r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE)
+        for line_num, row in enumerate(reader, 1):
+            if not row or all(not c.strip() for c in row):
+                continue
+            if row[0].strip().startswith("#"):
+                continue
+            yield line_num, row
+
+
+def _select_identifier_column(header_cols: Sequence[str]) -> int:
+    """Choose the identifier column index for a detected STRING TSV header."""
+    if header_cols[0] == "queryIndex":
+        for candidate in ("stringId", "preferredName"):
+            if candidate in header_cols:
+                return header_cols.index(candidate)
+    return 0
+
+
+def _read_identifier_file(filepath: str) -> List[str]:
+    """Read protein identifiers from a line- or tab-delimited file."""
+    values: List[str] = []
+    first_payload_line = True
+    id_col = 0
+    try:
+        for _, fields in _iter_tsv_rows(filepath):
+            first_field = fields[0].strip()
+            if first_payload_line:
+                first_payload_line = False
+                if first_field in STRING_TSV_HEADERS:
+                    id_col = _select_identifier_column([col.strip() for col in fields])
+                    LOGGER.debug("Skipping header row in %s: %s (using col %d)", filepath, first_field, id_col)
+                    continue
+            value = fields[id_col].strip() if len(fields) > id_col else ""
+            if value:
+                values.append(value)
+    except (FileNotFoundError, IsADirectoryError):
+        LOGGER.error("Identifier file not found: %s", filepath)
+        sys.exit(EXIT_ERROR)
+    except OSError as exc:
+        if os.path.isdir(filepath):
+            LOGGER.error("Identifier file not found: %s", filepath)
+        else:
+            LOGGER.error("Could not read identifier file %s: %s", filepath, exc)
+        sys.exit(EXIT_ERROR)
+    return values
+
+
 def resolve_identifiers(identifiers: Sequence[str]) -> List[str]:
     """Expand identifiers, reading files if argument begins with '@'.
 
@@ -202,42 +261,18 @@ def resolve_identifiers(identifiers: Sequence[str]) -> List[str]:
     """
     expanded: List[str] = []
     for item in identifiers:
-        if item.startswith("@"):
-            filepath = item[1:]
-            if not os.path.isfile(filepath):
-                LOGGER.error("Identifier file not found: %s", filepath)
-                sys.exit(EXIT_ERROR)
-            try:
-                with open(filepath, "r", encoding="utf-8-sig") as f:
-                    first_payload_line = True
-                    id_col = 0
-                    for line in f:
-                        stripped = line.strip()
-                        if not stripped or stripped.startswith("#"):
-                            continue
-                        fields = stripped.split("\t")
-                        first_field = fields[0].strip()
-                        if first_payload_line:
-                            first_payload_line = False
-                            if first_field in STRING_TSV_HEADERS:
-                                header_cols = [col.strip() for col in fields]
-                                if first_field == "queryIndex":
-                                    if "stringId" in header_cols:
-                                        id_col = header_cols.index("stringId")
-                                    elif "preferredName" in header_cols:
-                                        id_col = header_cols.index("preferredName")
-                                LOGGER.debug("Skipping header row in %s: %s (using col %d)", filepath, first_field, id_col)
-                                continue
-                        value = fields[id_col].strip() if len(fields) > id_col else ""
-                        if value:
-                            expanded.append(value)
-            except OSError as exc:
-                LOGGER.error("Could not read identifier file %s: %s", filepath, exc)
-                sys.exit(EXIT_ERROR)
-        else:
-            tokens = [t.strip() for t in item.replace(",", " ").split()]
-            expanded.extend([t for t in tokens if t])
+        if not item.startswith("@"):
+            expanded.extend(item.replace(",", " ").split())
+            continue
+        expanded.extend(_read_identifier_file(item[1:]))
     return expanded
+
+
+def _load_identifiers(raw_identifiers: Sequence[str]) -> List[str]:
+    """Resolve identifiers and abort with ``EXIT_USAGE`` if none remain."""
+    ids = resolve_identifiers(raw_identifiers)
+    require_identifiers(ids)
+    return ids
 
 
 def require_identifiers(ids: Sequence[str]) -> None:
@@ -261,9 +296,7 @@ def require_api_key(api_key: Optional[str]) -> str:
 
 def ensure_output_dir(output_path: str) -> None:
     """Ensure parent directory of output path exists."""
-    parent = os.path.dirname(os.path.abspath(output_path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
 
 
 def write_text(output_path: str, text: str) -> None:
@@ -271,6 +304,51 @@ def write_text(output_path: str, text: str) -> None:
     ensure_output_dir(output_path)
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(text)
+
+
+def _write_json(output_path: str, payload: Any) -> None:
+    """Stream pretty-printed JSON output directly to disk."""
+    ensure_output_dir(output_path)
+    with open(output_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+
+
+def _write_tsv(output_path: str, header_cols: Sequence[str], rows: Sequence[str]) -> None:
+    """Stream TSV header and row lines directly to disk."""
+    ensure_output_dir(output_path)
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write("\t".join(header_cols) + "\n")
+        f.writelines(f"{row}\n" for row in rows)
+
+
+def _string_params(species: int, *, ids: Optional[Sequence[str]] = None, **extra: Any) -> Dict[str, Any]:
+    """Build standard form parameters for STRING API POST endpoints."""
+    params: Dict[str, Any] = {"species": species, "caller_identity": CALLER_IDENTITY}
+    if ids is not None:
+        params["identifiers"] = "\r".join(ids)
+    params.update(extra)
+    return params
+
+
+def _post_text(client: HttpClient, endpoint: str, params: Dict[str, Any]) -> str:
+    """POST URL-encoded form parameters to a STRING API endpoint."""
+    return client.fetch_text(endpoint, method="POST", data=urlencode(params).encode("utf-8"))
+
+
+def _run_text_endpoint(
+    endpoint: str,
+    params: Dict[str, Any],
+    output: str,
+    label: str,
+    *,
+    ids: Optional[Sequence[str]] = None,
+    species: Optional[int] = None,
+) -> None:
+    """Fetch a text payload from STRING, write it verbatim, and report the path."""
+    client = get_http_client()
+    with api_guard(identifiers=ids, species=species, output=output):
+        write_text(output, _post_text(client, endpoint, params))
+        emit(f"Saved {label} to: {output}")
 
 
 def handle_api_error(
@@ -287,22 +365,23 @@ def handle_api_error(
     else:
         LOGGER.error("STRING API request failed: %s", msg)
 
-    transient = status in (429, 500, 502, 503, 504)
-    if transient:
+    if status in _TRANSIENT_HTTP_STATUSES:
         LOGGER.error("The STRING service reported a transient error; retry the command shortly.")
-    elif status in (400, 404) or "not found" in msg.lower():
-        if species:
-            LOGGER.error(
-                "HINT: Check if Taxon ID %s matches the organism for these identifiers. "
-                "Run 'species --query <name>' to find valid Taxon IDs, or 'map' to resolve symbols.",
-                species,
-            )
-        if identifiers:
-            LOGGER.error(
-                "HINT: One or more input identifiers (%s...) may not exist in STRING. "
-                "Try resolving identifiers first using 'map'.",
-                list(identifiers)[:5],
-            )
+        sys.exit(EXIT_ERROR)
+    if status not in (400, 404) and "not found" not in msg.lower():
+        sys.exit(EXIT_ERROR)
+    if species:
+        LOGGER.error(
+            "HINT: Check if Taxon ID %s matches the organism for these identifiers. "
+            "Run 'species --query <name>' to find valid Taxon IDs, or 'map' to resolve symbols.",
+            species,
+        )
+    if identifiers:
+        LOGGER.error(
+            "HINT: One or more input identifiers (%s...) may not exist in STRING. "
+            "Try resolving identifiers first using 'map'.",
+            list(identifiers)[:5],
+        )
     sys.exit(EXIT_ERROR)
 
 
@@ -321,7 +400,7 @@ def api_guard(
         yield
     except HttpError as exc:
         handle_api_error(exc, identifiers=identifiers, species=species)
-    except (json.JSONDecodeError, ValueError) as exc:
+    except ValueError as exc:
         LOGGER.error(
             "Could not parse the STRING response (possible API schema change): %s", exc
         )
@@ -332,23 +411,29 @@ def api_guard(
 
 
 # ----------------------------------------------------------------------
-# Pure data-processing helpers (imported directly by the test suite)
+# Pure data-processing helpers
 # ----------------------------------------------------------------------
 
-def _row_fdr(cols: Sequence[str], fdr_idx: int) -> float:
-    """Extract the finite FDR value from a split TSV row, defaulting to 1.0."""
-    if fdr_idx < 0 or len(cols) <= fdr_idx:
-        return 1.0
-    try:
-        val = float(cols[fdr_idx])
-    except ValueError:
-        return 1.0
-    return val if math.isfinite(val) else 1.0
+def _is_finite_number(value: Any) -> bool:
+    """Return True for non-bool real numbers that are finite."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def _record_fdr(record: Dict[str, Any]) -> float:
-    """Extract the finite FDR value from a JSON enrichment record, defaulting to 1.0."""
-    raw = record.get("fdr", 1.0)
+def _col_map(header: Sequence[str]) -> Dict[str, int]:
+    """Map each TSV header name to its first column index."""
+    mapping: Dict[str, int] = {}
+    for idx, name in enumerate(header):
+        mapping.setdefault(name, idx)
+    return mapping
+
+
+def _col_value(cols: Sequence[str], idx: Optional[int], default: str = "") -> str:
+    """Return column ``idx`` when present in ``cols``, else ``default``."""
+    return cols[idx] if idx is not None and len(cols) > idx else default
+
+
+def _parse_finite_fdr(raw: Any) -> float:
+    """Extract a finite FDR float from a raw TSV cell or JSON value, defaulting to 1.0."""
     if isinstance(raw, bool):
         return 1.0
     try:
@@ -360,12 +445,31 @@ def _record_fdr(record: Dict[str, Any]) -> float:
 
 def _validate_enrichment_filters(fdr: Optional[float], limit: Optional[int]) -> None:
     """Validate optional FDR and limit parameters fail-closed."""
-    if fdr is not None:
-        if isinstance(fdr, bool) or not isinstance(fdr, (int, float)) or not math.isfinite(fdr) or not (0.0 <= fdr <= 1.0):
-            raise ValueError(f"fdr must be a finite number in [0.0, 1.0], got {fdr!r}")
+    if fdr is not None and (not _is_finite_number(fdr) or not (0.0 <= fdr <= 1.0)):
+        raise ValueError(f"fdr must be a finite number in [0.0, 1.0], got {fdr!r}")
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
+        raise ValueError(f"limit must be a positive integer, got {limit!r}")
+
+
+def _rank_enrichment(scored: Iterable[Tuple[float, _T]], limit: Optional[int]) -> List[_T]:
+    """Order ``(fdr, item)`` pairs ascending by FDR, keeping at most ``limit`` when specified."""
     if limit is not None:
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
-            raise ValueError(f"limit must be a positive integer, got {limit!r}")
+        ordered = heapq.nsmallest(limit, scored, key=lambda item: item[0])
+    else:
+        ordered = sorted(scored, key=lambda item: item[0])
+    return [item for _, item in ordered]
+
+
+def _dedupe_first(items: Iterable[_T], key_fn: Callable[[_T], Any]) -> List[_T]:
+    """Return items keeping only the first element seen for each computed key."""
+    seen: set = set()
+    unique: List[_T] = []
+    for item in items:
+        key = key_fn(item)
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return unique
 
 
 def filter_enrichment_rows(
@@ -384,27 +488,26 @@ def filter_enrichment_rows(
     - truncates to ``limit`` rows when a positive limit is given
     """
     _validate_enrichment_filters(fdr, limit)
-    header = list(header)
-    cat_idx = header.index("category") if "category" in header else -1
-    fdr_idx = header.index("fdr") if "fdr" in header else -1
+    columns = _col_map(header)
+    cat_idx = columns.get("category")
+    fdr_idx = columns.get("fdr")
     target = category.strip().lower() if category else None
+    if target and cat_idx is None:
+        return []
+    needed = [idx for idx in (cat_idx if target else None, fdr_idx) if idx is not None]
+    maxsplit = max(needed) + 1 if needed else 0
 
-    scored: List[Tuple[float, str]] = []
-    for row in rows:
-        cols = row.split("\t")
-        if target:
-            row_cat = cols[cat_idx].strip().lower() if (cat_idx >= 0 and len(cols) > cat_idx) else ""
-            if row_cat != target:
+    def _iter_scored() -> Iterator[Tuple[float, str]]:
+        for row in rows:
+            cols = row.split("\t", maxsplit) if maxsplit else ()
+            if target and _col_value(cols, cat_idx).strip().lower() != target:
                 continue
-        value = _row_fdr(cols, fdr_idx)
-        if fdr is not None and value > fdr:
-            continue
-        scored.append((value, row))
+            value = _parse_finite_fdr(_col_value(cols, fdr_idx)) if fdr_idx is not None else 1.0
+            if fdr is not None and value > fdr:
+                continue
+            yield value, row
 
-    scored.sort(key=lambda item: item[0])
-    if limit is not None:
-        scored = scored[:limit]
-    return [row for _, row in scored]
+    return _rank_enrichment(_iter_scored(), limit)
 
 
 def filter_enrichment_records(
@@ -416,67 +519,69 @@ def filter_enrichment_records(
     """JSON counterpart of :func:`filter_enrichment_rows`."""
     _validate_enrichment_filters(fdr, limit)
     target = category.strip().lower() if category else None
-    scored: List[Tuple[float, Dict[str, Any]]] = []
-    for record in records:
-        if target and str(record.get("category", "")).strip().lower() != target:
-            continue
-        value = _record_fdr(record)
-        if fdr is not None and value > fdr:
-            continue
-        scored.append((value, record))
 
-    scored.sort(key=lambda item: item[0])
-    if limit is not None:
-        scored = scored[:limit]
-    return [record for _, record in scored]
+    def _iter_scored() -> Iterator[Tuple[float, Dict[str, Any]]]:
+        for record in records:
+            if target and str(record.get("category", "")).strip().lower() != target:
+                continue
+            value = _parse_finite_fdr(record.get("fdr", 1.0))
+            if fdr is not None and value > fdr:
+                continue
+            yield value, record
+
+    return _rank_enrichment(_iter_scored(), limit)
+
+
+def _summarize_network(
+    entries: Iterable[Tuple[Sequence[Any], Tuple[bool, Any]]],
+    edge_count: int,
+) -> Dict[str, Any]:
+    """Accumulate unique node count and mean confidence score without retaining all scores."""
+    nodes: set = set()
+    score_sum = 0.0
+    score_count = 0
+    for edge_nodes, (has_score, raw_score) in entries:
+        nodes.update(edge_nodes)
+        if not has_score:
+            continue
+        try:
+            score_sum += float(raw_score)
+            score_count += 1
+        except (TypeError, ValueError):
+            continue
+    return {
+        "nodes": len(nodes),
+        "edges": edge_count,
+        "average_score": (score_sum / score_count) if score_count else 0.0,
+    }
 
 
 def summarize_network_rows(header: Sequence[str], rows: Sequence[str]) -> Dict[str, Any]:
     """Compute node count, edge count and mean confidence for network TSV rows."""
-    header = list(header)
-    ida_idx = header.index("stringId_A") if "stringId_A" in header else 0
-    idb_idx = header.index("stringId_B") if "stringId_B" in header else 1
-    score_idx = header.index("score") if "score" in header else -1
+    columns = _col_map(header)
+    ida_idx = columns.get("stringId_A", 0)
+    idb_idx = columns.get("stringId_B", 1)
+    score_idx = columns.get("score")
+    maxsplit = max(idx for idx in (ida_idx, idb_idx, score_idx) if idx is not None) + 1
 
-    nodes: set = set()
-    scores: List[float] = []
-    for row in rows:
-        cols = row.split("\t")
-        if len(cols) > ida_idx:
-            nodes.add(cols[ida_idx])
-        if len(cols) > idb_idx:
-            nodes.add(cols[idb_idx])
-        if score_idx >= 0 and len(cols) > score_idx:
-            try:
-                scores.append(float(cols[score_idx]))
-            except ValueError:
-                continue
-    return {
-        "nodes": len(nodes),
-        "edges": len(rows),
-        "average_score": (sum(scores) / len(scores)) if scores else 0.0,
-    }
+    def _iter_entries() -> Iterator[Tuple[List[str], Tuple[bool, Any]]]:
+        for row in rows:
+            cols = row.split("\t", maxsplit)
+            edge_nodes = [cols[idx] for idx in (ida_idx, idb_idx) if len(cols) > idx]
+            has_score = score_idx is not None and len(cols) > score_idx
+            yield edge_nodes, (has_score, cols[score_idx] if has_score else None)
+
+    return _summarize_network(_iter_entries(), len(rows))
 
 
 def summarize_network_records(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """JSON counterpart of :func:`summarize_network_rows`."""
-    nodes: set = set()
-    scores: List[float] = []
-    for edge in records:
-        if "stringId_A" in edge:
-            nodes.add(edge["stringId_A"])
-        if "stringId_B" in edge:
-            nodes.add(edge["stringId_B"])
-        if "score" in edge:
-            try:
-                scores.append(float(edge["score"]))
-            except (TypeError, ValueError):
-                continue
-    return {
-        "nodes": len(nodes),
-        "edges": len(records),
-        "average_score": (sum(scores) / len(scores)) if scores else 0.0,
-    }
+    def _iter_entries() -> Iterator[Tuple[List[Any], Tuple[bool, Any]]]:
+        for edge in records:
+            edge_nodes = [edge[key] for key in ("stringId_A", "stringId_B") if key in edge]
+            yield edge_nodes, ("score" in edge, edge.get("score"))
+
+    return _summarize_network(_iter_entries(), len(records))
 
 
 def parse_ranked_tsv(input_file: str) -> Tuple[List[str], List[Tuple[int, str]]]:
@@ -488,30 +593,24 @@ def parse_ranked_tsv(input_file: str) -> Tuple[List[str], List[Tuple[int, str]]]
     """
     valid_rows: List[str] = []
     malformed: List[Tuple[int, str]] = []
-    with open(input_file, "r", encoding="utf-8-sig", newline="") as f:
-        reader = csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE)
-        for line_num, row in enumerate(reader, 1):
-            if not row or all(not c.strip() for c in row):
-                continue
-            if row[0].strip().startswith("#"):
-                continue
-            if len(row) < 2:
-                malformed.append((line_num, "Fewer than 2 columns"))
-                continue
-            ident = row[0].strip()
-            score_str = row[1].strip()
-            if not ident:
-                malformed.append((line_num, "Empty identifier"))
-                continue
-            try:
-                score = float(score_str)
-            except ValueError:
-                malformed.append((line_num, f"Non-numeric score '{score_str}'"))
-                continue
-            if not math.isfinite(score):
-                malformed.append((line_num, f"Non-finite score '{score_str}'"))
-                continue
-            valid_rows.append(f"{ident}\t{score}")
+    for line_num, row in _iter_tsv_rows(input_file):
+        if len(row) < 2:
+            malformed.append((line_num, "Fewer than 2 columns"))
+            continue
+        ident = row[0].strip()
+        score_str = row[1].strip()
+        if not ident:
+            malformed.append((line_num, "Empty identifier"))
+            continue
+        try:
+            score = float(score_str)
+        except ValueError:
+            malformed.append((line_num, f"Non-numeric score '{score_str}'"))
+            continue
+        if not math.isfinite(score):
+            malformed.append((line_num, f"Non-finite score '{score_str}'"))
+            continue
+        valid_rows.append(f"{ident}\t{score}")
     return valid_rows, malformed
 
 
@@ -527,69 +626,64 @@ def split_tsv(raw_text: str) -> Tuple[List[str], List[str]]:
 # Subcommand implementations
 # ----------------------------------------------------------------------
 
+def _json_query_key(row: Dict[str, Any]) -> Any:
+    """Return the deduplication key for a STRING mapping JSON record (preserving index 0)."""
+    query_index = row.get("queryIndex")
+    return query_index if query_index is not None else row.get("queryItem")
+
+
+def _emit_enrichment_summary(entries: Sequence[Tuple[str, str, str, str]]) -> None:
+    """Print the top-5 enriched term table to stdout."""
+    emit(f"Top {len(entries)} Enriched Terms:")
+    emit(f"{'Category':<15} {'Term':<15} {'FDR':<10} {'Description'}")
+    emit(f"{'-'*15} {'-'*15} {'-'*10} {'-'*40}")
+    for cat, term, fdr_text, desc in entries:
+        emit(f"{cat[:14]:<15} {term[:14]:<15} {fdr_text:<10} {desc[:45]}")
+
+
 def cmd_species(args: argparse.Namespace) -> None:
     """Subcommand: species lookup."""
     query = (args.query or "").strip().lower()
     if query:
-        matches = [
+        organisms = [
             org
             for org in MODEL_ORGANISMS
             if query in str(org["taxon_id"])
             or query in org["scientific_name"].lower()
             or query in org["common_name"].lower()
         ]
-
-        if not matches:
+        if not organisms:
             emit(f"No built-in match found for query: '{args.query}'.")
             emit("Use NCBI Taxonomy browser (https://www.ncbi.nlm.nih.gov/taxonomy) for other species.")
             sys.exit(EXIT_OK)
-
-        emit(f"Found {len(matches)} matching model organism(s):")
-        emit(f"{'Taxon ID':<10} {'Scientific Name':<35} {'Common Name'}")
-        emit(f"{'-'*10} {'-'*35} {'-'*25}")
-        for org in matches:
-            emit(f"{org['taxon_id']:<10} {org['scientific_name']:<35} {org['common_name']}")
+        heading, sci_w, common_w = f"Found {len(organisms)} matching model organism(s):", 35, 25
     else:
-        emit("Common Model Organisms and NCBI Taxon IDs:")
-        emit(f"{'Taxon ID':<10} {'Scientific Name':<42} {'Common Name'}")
-        emit(f"{'-'*10} {'-'*42} {'-'*30}")
-        for org in MODEL_ORGANISMS:
-            emit(f"{org['taxon_id']:<10} {org['scientific_name']:<42} {org['common_name']}")
+        organisms = MODEL_ORGANISMS
+        heading, sci_w, common_w = "Common Model Organisms and NCBI Taxon IDs:", 42, 30
+
+    emit(heading)
+    emit(f"{'Taxon ID':<10} {'Scientific Name':<{sci_w}} {'Common Name'}")
+    emit(f"{'-'*10} {'-'*sci_w} {'-'*common_w}")
+    for org in organisms:
+        emit(f"{org['taxon_id']:<10} {org['scientific_name']:<{sci_w}} {org['common_name']}")
 
 
 def cmd_map(args: argparse.Namespace) -> None:
     """Subcommand: map identifiers to STRING IDs."""
-    ids = resolve_identifiers(args.identifiers)
-    require_identifiers(ids)
-    client = get_http_client()
-
-    params: Dict[str, Any] = {
-        "identifiers": "\r".join(ids),
-        "species": args.species,
-        "caller_identity": CALLER_IDENTITY,
-        "echo_query": args.echo_query,
-    }
-
-    fmt = args.format.lower()
-    endpoint = f"{fmt}/get_string_ids"
+    ids = _load_identifiers(args.identifiers)
+    params = _string_params(args.species, ids=ids, echo_query=args.echo_query)
+    endpoint = f"{args.format}/get_string_ids"
     LOGGER.debug("Mapping %d identifier(s) against taxon %s", len(ids), args.species)
 
     with api_guard(identifiers=ids, species=args.species, output=args.output):
-        raw_text = client.fetch_text(endpoint, method="POST", data=urlencode(params).encode("utf-8"))
+        raw_text = _post_text(get_http_client(), endpoint, params)
 
-        if fmt == "json":
-            data = json.loads(raw_text)
-            if args.limit_to_best and isinstance(data, list):
-                seen: set = set()
-                filtered = []
-                for row in data:
-                    q = row.get("queryIndex") if row.get("queryIndex") is not None else row.get("queryItem")
-                    if q not in seen:
-                        seen.add(q)
-                        filtered.append(row)
-                data = filtered
-            write_text(args.output, json.dumps(data, indent=2))
-            emit(f"Mapped {len(data)} identifiers to JSON: {args.output}")
+        if args.format == "json":
+            records = json.loads(raw_text)
+            if args.limit_to_best and isinstance(records, list):
+                records = _dedupe_first(records, _json_query_key)
+            _write_json(args.output, records)
+            emit(f"Mapped {len(records)} identifiers to JSON: {args.output}")
             return
 
         header_cols, data_rows = split_tsv(raw_text)
@@ -600,47 +694,37 @@ def cmd_map(args: argparse.Namespace) -> None:
             return
 
         if args.limit_to_best:
-            seen_queries: set = set()
-            best_rows = []
-            query_idx = header_cols.index("queryIndex") if "queryIndex" in header_cols else 0
-            for row in data_rows:
-                cols = row.split("\t")
-                q_val = cols[query_idx] if len(cols) > query_idx else row
-                if q_val not in seen_queries:
-                    seen_queries.add(q_val)
-                    best_rows.append(row)
-            data_rows = best_rows
+            query_idx = _col_map(header_cols).get("queryIndex", 0)
+            maxsplit = query_idx + 1
+            data_rows = _dedupe_first(
+                data_rows,
+                lambda row: _col_value(row.split("\t", maxsplit), query_idx, row),
+            )
 
-        write_text(args.output, "\t".join(header_cols) + "\n" + "".join(r + "\n" for r in data_rows))
+        _write_tsv(args.output, header_cols, data_rows)
         emit(f"Mapped {len(data_rows)} matches to TSV: {args.output}")
 
 
 def cmd_network(args: argparse.Namespace) -> None:
     """Subcommand: network interaction query."""
-    ids = resolve_identifiers(args.identifiers)
-    require_identifiers(ids)
-    client = get_http_client()
-
-    params: Dict[str, Any] = {
-        "identifiers": "\r".join(ids),
-        "species": args.species,
-        "caller_identity": CALLER_IDENTITY,
-        "required_score": args.required_score,
-        "network_type": args.network_type,
-        "add_nodes": args.add_nodes,
-    }
-
-    fmt = args.format.lower()
-    endpoint = f"{fmt}/network"
+    ids = _load_identifiers(args.identifiers)
+    params = _string_params(
+        args.species,
+        ids=ids,
+        required_score=args.required_score,
+        network_type=args.network_type,
+        add_nodes=args.add_nodes,
+    )
+    endpoint = f"{args.format}/network"
 
     with api_guard(identifiers=ids, species=args.species, output=args.output):
-        raw_text = client.fetch_text(endpoint, method="POST", data=urlencode(params).encode("utf-8"))
+        raw_text = _post_text(get_http_client(), endpoint, params)
         write_text(args.output, raw_text)
 
         if args.summary:
-            if fmt == "json":
-                data = json.loads(raw_text)
-                stats = summarize_network_records(data if isinstance(data, list) else [])
+            if args.format == "json":
+                edges = json.loads(raw_text)
+                stats = summarize_network_records(edges if isinstance(edges, list) else [])
             else:
                 header_cols, rows = split_tsv(raw_text)
                 stats = summarize_network_rows(header_cols, rows)
@@ -654,51 +738,31 @@ def cmd_network(args: argparse.Namespace) -> None:
 
 def cmd_partners(args: argparse.Namespace) -> None:
     """Subcommand: interaction partners."""
-    ids = resolve_identifiers(args.identifiers)
-    require_identifiers(ids)
-    client = get_http_client()
-
-    params: Dict[str, Any] = {
-        "identifiers": "\r".join(ids),
-        "species": args.species,
-        "caller_identity": CALLER_IDENTITY,
-        "limit": args.limit,
-        "required_score": args.required_score,
-        "network_type": args.network_type,
-    }
-
-    fmt = args.format.lower()
-    endpoint = f"{fmt}/interaction_partners"
-
-    with api_guard(identifiers=ids, species=args.species, output=args.output):
-        raw_text = client.fetch_text(endpoint, method="POST", data=urlencode(params).encode("utf-8"))
-        write_text(args.output, raw_text)
-        emit(f"Saved interaction partners to: {args.output}")
+    ids = _load_identifiers(args.identifiers)
+    params = _string_params(
+        args.species,
+        ids=ids,
+        limit=args.limit,
+        required_score=args.required_score,
+        network_type=args.network_type,
+    )
+    _run_text_endpoint(
+        f"{args.format}/interaction_partners", params, args.output, "interaction partners", ids=ids, species=args.species
+    )
 
 
 def cmd_ppi_enrichment(args: argparse.Namespace) -> None:
     """Subcommand: PPI enrichment analysis."""
-    ids = resolve_identifiers(args.identifiers)
-    require_identifiers(ids)
-    client = get_http_client()
-
-    params: Dict[str, Any] = {
-        "identifiers": "\r".join(ids),
-        "species": args.species,
-        "caller_identity": CALLER_IDENTITY,
-        "required_score": args.required_score,
-    }
-
-    fmt = args.format.lower()
-    endpoint = f"{fmt}/ppi_enrichment"
+    ids = _load_identifiers(args.identifiers)
+    params = _string_params(args.species, ids=ids, required_score=args.required_score)
+    endpoint = f"{args.format}/ppi_enrichment"
 
     with api_guard(identifiers=ids, species=args.species, output=args.output):
-        raw_text = client.fetch_text(endpoint, method="POST", data=urlencode(params).encode("utf-8"))
+        raw_text = _post_text(get_http_client(), endpoint, params)
         write_text(args.output, raw_text)
 
-        if fmt == "json":
-            data = json.loads(raw_text)
-            record = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else {})
+        if args.format == "json":
+            record = first_record(json.loads(raw_text))
         else:
             header_cols, rows = split_tsv(raw_text)
             record = dict(zip(header_cols, rows[0].split("\t"), strict=False)) if rows else {}
@@ -717,47 +781,32 @@ def cmd_ppi_enrichment(args: argparse.Namespace) -> None:
 
 def cmd_enrichment(args: argparse.Namespace) -> None:
     """Subcommand: functional enrichment with filtering."""
-    ids = resolve_identifiers(args.identifiers)
-    require_identifiers(ids)
-    client = get_http_client()
-
-    params: Dict[str, Any] = {
-        "identifiers": "\r".join(ids),
-        "species": args.species,
-        "caller_identity": CALLER_IDENTITY,
-    }
-
-    fmt = args.format.lower()
-    endpoint = f"{fmt}/enrichment"
+    ids = _load_identifiers(args.identifiers)
+    params = _string_params(args.species, ids=ids)
+    endpoint = f"{args.format}/enrichment"
 
     with api_guard(identifiers=ids, species=args.species, output=args.output):
-        raw_text = client.fetch_text(endpoint, method="POST", data=urlencode(params).encode("utf-8"))
+        raw_text = _post_text(get_http_client(), endpoint, params)
 
-        if fmt == "json":
-            data = json.loads(raw_text)
+        if args.format == "json":
+            payload = json.loads(raw_text)
             records = filter_enrichment_records(
-                data if isinstance(data, list) else [],
+                payload if isinstance(payload, list) else [],
                 category=args.category,
                 fdr=args.fdr,
                 limit=args.limit,
             )
-            write_text(args.output, json.dumps(records, indent=2))
-
+            _write_json(args.output, records)
             if args.summary:
-                emit(f"Top {min(5, len(records))} Enriched Terms:")
-                emit(f"{'Category':<15} {'Term':<15} {'FDR':<10} {'Description'}")
-                emit(f"{'-'*15} {'-'*15} {'-'*10} {'-'*40}")
-                for record in records[:5]:
-                    try:
-                        fdr_val = f"{float(record.get('fdr', 1.0)):.2e}"
-                    except (TypeError, ValueError):
-                        fdr_val = "N/A"
-                    emit(
-                        f"{str(record.get('category', ''))[:14]:<15} "
-                        f"{str(record.get('term', ''))[:14]:<15} "
-                        f"{fdr_val:<10} {str(record.get('description', ''))[:45]}"
+                _emit_enrichment_summary([
+                    (
+                        str(record.get("category", "")),
+                        str(record.get("term", "")),
+                        f"{_parse_finite_fdr(record.get('fdr', 1.0)):.2e}",
+                        str(record.get("description", "")),
                     )
-
+                    for record in records[:5]
+                ])
             emit(f"Saved {len(records)} enrichment terms to: {args.output}")
             return
 
@@ -771,89 +820,62 @@ def cmd_enrichment(args: argparse.Namespace) -> None:
         kept = filter_enrichment_rows(
             header_cols, rows, category=args.category, fdr=args.fdr, limit=args.limit
         )
-        write_text(args.output, "\t".join(header_cols) + "\n" + "".join(r + "\n" for r in kept))
+        _write_tsv(args.output, header_cols, kept)
 
         if args.summary:
-            cat_idx = header_cols.index("category") if "category" in header_cols else -1
-            term_idx = header_cols.index("term") if "term" in header_cols else -1
-            desc_idx = header_cols.index("description") if "description" in header_cols else -1
-            fdr_idx = header_cols.index("fdr") if "fdr" in header_cols else -1
-
-            emit(f"Top {min(5, len(kept))} Enriched Terms:")
-            emit(f"{'Category':<15} {'Term':<15} {'FDR':<10} {'Description'}")
-            emit(f"{'-'*15} {'-'*15} {'-'*10} {'-'*40}")
+            columns = _col_map(header_cols)
+            cat_idx = columns.get("category")
+            term_idx = columns.get("term")
+            desc_idx = columns.get("description")
+            fdr_idx = columns.get("fdr")
+            entries = []
             for row in kept[:5]:
                 cols = row.split("\t")
-                cat = cols[cat_idx][:14] if (cat_idx >= 0 and len(cols) > cat_idx) else "N/A"
-                term = cols[term_idx][:14] if (term_idx >= 0 and len(cols) > term_idx) else "N/A"
-                desc = cols[desc_idx][:45] if (desc_idx >= 0 and len(cols) > desc_idx) else "N/A"
-                emit(f"{cat:<15} {term:<15} {_row_fdr(cols, fdr_idx):.2e}   {desc}")
+                fdr_val = _parse_finite_fdr(_col_value(cols, fdr_idx)) if fdr_idx is not None else 1.0
+                entries.append((
+                    _col_value(cols, cat_idx, "N/A"),
+                    _col_value(cols, term_idx, "N/A"),
+                    f"{fdr_val:.2e}",
+                    _col_value(cols, desc_idx, "N/A"),
+                ))
+            _emit_enrichment_summary(entries)
 
         emit(f"Saved {len(kept)} enrichment terms to: {args.output}")
 
 
 def cmd_functional_terms(args: argparse.Namespace) -> None:
     """Subcommand: functional terms query."""
-    client = get_http_client()
-    params: Dict[str, Any] = {
-        "term_text": args.term_text,
-        "species": args.species,
-        "caller_identity": CALLER_IDENTITY,
-        "limit": args.limit,
-    }
-
-    fmt = args.format.lower()
-    endpoint = f"{fmt}/functional_terms"
-
-    with api_guard(species=args.species, output=args.output):
-        raw_text = client.fetch_text(endpoint, method="POST", data=urlencode(params).encode("utf-8"))
-        write_text(args.output, raw_text)
-        emit(f"Saved functional terms matching '{args.term_text}' to: {args.output}")
+    params = _string_params(args.species, term_text=args.term_text, limit=args.limit)
+    _run_text_endpoint(
+        f"{args.format}/functional_terms",
+        params,
+        args.output,
+        f"functional terms matching '{args.term_text}'",
+        species=args.species,
+    )
 
 
 def cmd_functional_annotation(args: argparse.Namespace) -> None:
     """Subcommand: functional annotations for proteins."""
-    ids = resolve_identifiers(args.identifiers)
-    require_identifiers(ids)
-    client = get_http_client()
-
-    params: Dict[str, Any] = {
-        "identifiers": "\r".join(ids),
-        "species": args.species,
-        "caller_identity": CALLER_IDENTITY,
-        "allow_pubmed": args.allow_pubmed,
-    }
-
-    fmt = args.format.lower()
-    endpoint = f"{fmt}/functional_annotation"
-
-    with api_guard(identifiers=ids, species=args.species, output=args.output):
-        raw_text = client.fetch_text(endpoint, method="POST", data=urlencode(params).encode("utf-8"))
-        write_text(args.output, raw_text)
-        emit(f"Saved functional annotations to: {args.output}")
+    ids = _load_identifiers(args.identifiers)
+    params = _string_params(args.species, ids=ids, allow_pubmed=args.allow_pubmed)
+    _run_text_endpoint(
+        f"{args.format}/functional_annotation",
+        params,
+        args.output,
+        "functional annotations",
+        ids=ids,
+        species=args.species,
+    )
 
 
 def _homology(args: argparse.Namespace, endpoint_name: str, label: str) -> None:
     """Shared implementation for the homology subcommands."""
-    ids = resolve_identifiers(args.identifiers)
-    require_identifiers(ids)
-    client = get_http_client()
-
-    params: Dict[str, Any] = {
-        "identifiers": "\r".join(ids),
-        "species": args.species,
-        "caller_identity": CALLER_IDENTITY,
-    }
+    ids = _load_identifiers(args.identifiers)
+    params = _string_params(args.species, ids=ids)
     if args.species_b:
         params["species_b"] = args.species_b
-
-    fmt = args.format.lower()
-    endpoint = f"{fmt}/{endpoint_name}"
-
-    with api_guard(identifiers=ids, species=args.species, output=args.output):
-        raw_text = client.fetch_text(endpoint, method="POST", data=urlencode(params).encode("utf-8"))
-        write_text(args.output, raw_text)
-        emit(f"Saved {label} to: {args.output}")
+    _run_text_endpoint(f"{args.format}/{endpoint_name}", params, args.output, label, ids=ids, species=args.species)
 
 
 def cmd_homology(args: argparse.Namespace) -> None:
@@ -868,28 +890,22 @@ def cmd_homology_best(args: argparse.Namespace) -> None:
 
 def cmd_image(args: argparse.Namespace) -> None:
     """Subcommand: generate network visualization image."""
-    ids = resolve_identifiers(args.identifiers)
-    require_identifiers(ids)
-    client = get_http_client()
-
-    img_format = args.format.lower()
-    endpoint = f"{img_format}/network"
-
-    params: Dict[str, Any] = {
-        "identifiers": "\r".join(ids),
-        "species": args.species,
-        "caller_identity": CALLER_IDENTITY,
-        "network_flavor": args.network_flavor,
-        "add_color_nodes": args.add_color_nodes,
-        "hide_node_labels": 1 if args.hide_node_labels else 0,
-    }
+    ids = _load_identifiers(args.identifiers)
+    params = _string_params(
+        args.species,
+        ids=ids,
+        network_flavor=args.network_flavor,
+        add_color_nodes=args.add_color_nodes,
+        hide_node_labels=1 if args.hide_node_labels else 0,
+    )
+    endpoint = f"{args.format}/network"
 
     with api_guard(identifiers=ids, species=args.species, output=args.output):
-        data_bytes = client.fetch_bytes(endpoint, method="POST", data=urlencode(params).encode("utf-8"))
+        data_bytes = get_http_client().fetch_bytes(endpoint, method="POST", data=urlencode(params).encode("utf-8"))
         ensure_output_dir(args.output)
         with open(args.output, "wb") as f:
             f.write(data_bytes)
-        emit(f"Saved network image ({img_format}) to: {args.output} ({len(data_bytes)} bytes)")
+        emit(f"Saved network image ({args.format}) to: {args.output} ({len(data_bytes)} bytes)")
 
 
 def fetch_absolute_text(url: str, *, timeout: float = 60.0) -> str:
@@ -901,7 +917,7 @@ def fetch_absolute_text(url: str, *, timeout: float = 60.0) -> str:
     A throw-away client scoped to that host preserves polite rate limiting and
     retry behaviour instead of dropping down to a raw urllib call.
     """
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+    if not _is_finite_number(timeout) or timeout <= 0:
         raise ValueError(f"Invalid positive finite timeout required, got {timeout!r}")
     parsed = urlsplit(url)
     host = (parsed.hostname or "").rstrip(".").lower()
@@ -909,13 +925,7 @@ def fetch_absolute_text(url: str, *, timeout: float = 60.0) -> str:
         raise ValueError(f"Refusing to fetch non-HTTPS or malformed URL: {url}")
     if host != "string-db.org" and not host.endswith(".string-db.org"):
         raise ValueError(f"Refusing to fetch URL outside string-db.org: {url}")
-    client = HttpClient(
-        base_url=f"{parsed.scheme}://{parsed.netloc}/",
-        qps=RATE_LIMIT_QPS,
-        user_agent=CALLER_IDENTITY,
-        max_retries=2,
-        timeout=float(timeout),
-    )
+    client = get_http_client(base_url=f"{parsed.scheme}://{parsed.netloc}/", max_retries=2, timeout=float(timeout))
     path = parsed.path.lstrip("/")
     if parsed.query:
         path = f"{path}?{parsed.query}"
@@ -945,12 +955,12 @@ def cmd_valuesranks_key(args: argparse.Namespace) -> None:
 
     with api_guard(output=args.output):
         raw_text = client.fetch_text(endpoint, method="GET")
-        data = json.loads(raw_text)
-        record = first_record(data)
+        payload = json.loads(raw_text)
+        record = first_record(payload)
         api_key = record.get("api_key")
 
         if args.output is not None:
-            write_text(args.output, json.dumps(data, indent=2))
+            _write_json(args.output, payload)
             emit(f"Saved API key to: {args.output}")
 
         if api_key:
@@ -974,14 +984,16 @@ def cmd_valuesranks_submit(args: argparse.Namespace) -> None:
     """
     api_key = require_api_key(args.api_key)
 
-    if not os.path.isfile(args.input_file):
-        LOGGER.error("Input file not found: %s", args.input_file)
-        sys.exit(EXIT_ERROR)
-
     try:
         valid_rows, malformed = parse_ranked_tsv(args.input_file)
+    except (FileNotFoundError, IsADirectoryError):
+        LOGGER.error("Input file not found: %s", args.input_file)
+        sys.exit(EXIT_ERROR)
     except OSError as exc:
-        LOGGER.error("Could not read %s: %s", args.input_file, exc)
+        if os.path.isdir(args.input_file):
+            LOGGER.error("Input file not found: %s", args.input_file)
+        else:
+            LOGGER.error("Could not read %s: %s", args.input_file, exc)
         sys.exit(EXIT_ERROR)
 
     if malformed:
@@ -995,23 +1007,17 @@ def cmd_valuesranks_submit(args: argparse.Namespace) -> None:
         LOGGER.error("No valid data rows found in input file: %s", args.input_file)
         sys.exit(EXIT_ERROR)
 
-    client = get_http_client()
-    params: Dict[str, Any] = {
-        "species": args.species,
-        "caller_identity": CALLER_IDENTITY,
-        "api_key": api_key,
-        "ge_fdr": args.ge_fdr,
-        "identifiers": "\n".join(valid_rows),
-    }
+    params = _string_params(
+        args.species,
+        api_key=api_key,
+        ge_fdr=args.ge_fdr,
+        identifiers="\n".join(valid_rows),
+    )
     if args.rank_direction is not None:
         params["ge_enrichment_rank_direction"] = args.rank_direction
 
     with api_guard(species=args.species, output=args.output):
-        raw_text = client.fetch_text(
-            "json/valuesranks_enrichment_submit",
-            method="POST",
-            data=urlencode(params).encode("utf-8"),
-        )
+        raw_text = _post_text(get_http_client(), "json/valuesranks_enrichment_submit", params)
         write_text(args.output, raw_text)
 
         record = first_record(json.loads(raw_text))
@@ -1044,15 +1050,31 @@ def _handle_valuesranks_success(record: Dict[str, Any], output_path: str, timeou
     if not download_url or not isinstance(download_url, str):
         LOGGER.error("Job finished but STRING returned no download_url.")
         sys.exit(EXIT_ERROR)
-    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
-        LOGGER.error("Job finished but timeout budget expired before downloading results.")
-        sys.exit(EXIT_ERROR)
     with api_guard(output=output_path):
-        res_text = fetch_absolute_text(download_url, timeout=timeout)
-        write_text(output_path, res_text)
+        try:
+            results_tsv = fetch_absolute_text(download_url, timeout=timeout)
+        except ValueError as exc:
+            LOGGER.error("Could not download completed valuesranks results: %s", exc)
+            sys.exit(EXIT_ERROR)
+        write_text(output_path, results_tsv)
         emit(f"Saved completed valuesranks results to: {output_path}")
         if record.get("page_url"):
             emit(f"Interactive results page: {record['page_url']}")
+
+
+def _fetch_valuesranks_status(
+    client: HttpClient, query_path: str, timeout: float
+) -> Tuple[str, Dict[str, Any], Any]:
+    """Fetch and unpack a single Values/Ranks status payload."""
+    raw_text = client.fetch_text(query_path, method="GET", timeout=timeout)
+    record = first_record(json.loads(raw_text))
+    return raw_text, record, record.get("status")
+
+
+def _is_fatal_client_error(exc: Exception) -> bool:
+    """Return True for non-retryable 4xx HTTP errors (excluding 429 rate limits)."""
+    status_code = getattr(exc, "status_code", None)
+    return isinstance(status_code, int) and 400 <= status_code < 500 and status_code != 429
 
 
 def cmd_valuesranks_status(args: argparse.Namespace) -> None:
@@ -1073,66 +1095,65 @@ def cmd_valuesranks_status(args: argparse.Namespace) -> None:
         "api_key": api_key,
         "caller_identity": CALLER_IDENTITY,
     }
-
-    endpoint = "json/valuesranks_enrichment_status"
-    query_path = f"{endpoint}?{urlencode(params)}"
+    query_path = f"json/valuesranks_enrichment_status?{urlencode(params)}"
+    client = get_http_client(max_retries=0)
 
     if not args.wait:
-        client = get_http_client(timeout=min(float(args.timeout), 60.0), max_retries=0)
         with api_guard(output=args.output):
-            raw_text = client.fetch_text(query_path, method="GET")
-            record = first_record(json.loads(raw_text))
-            status_val = record.get("status")
+            raw_text, _, status_val = _fetch_valuesranks_status(
+                client, query_path, timeout=min(float(args.timeout), _SINGLE_STATUS_TIMEOUT_CAP)
+            )
             write_text(args.output, raw_text)
         emit(f"Job status: {status_val}. Saved status to: {args.output}")
         return
 
-    start_time = time.monotonic()
-    sleep_interval = 3.0
+    deadline = time.monotonic() + args.timeout
+    sleep_interval = _POLL_INITIAL_INTERVAL
     consecutive_errors = 0
-    max_consecutive_errors = 5
+
+    def _sleep_backoff(remaining: float, log_fn: Callable[..., None], msg: str, *msg_args: Any) -> None:
+        nonlocal sleep_interval
+        sleep_for = min(sleep_interval, remaining)
+        log_fn(msg, *msg_args, sleep_for)
+        time.sleep(sleep_for)
+        sleep_interval = min(sleep_interval * _POLL_BACKOFF_FACTOR, _POLL_MAX_INTERVAL)
 
     while True:
-        remaining = args.timeout - (time.monotonic() - start_time)
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
             LOGGER.error("Job %s exceeded timeout of %ss.", args.job_id, args.timeout)
             sys.exit(EXIT_ERROR)
 
-        client = get_http_client(timeout=max(1.0, min(remaining, 30.0)), max_retries=0)
         try:
-            raw_text = client.fetch_text(query_path, method="GET")
-            record = first_record(json.loads(raw_text))
-            status_val = record.get("status")
+            raw_text, record, status_val = _fetch_valuesranks_status(
+                client, query_path, timeout=max(1.0, min(remaining, _POLL_REQUEST_CAP))
+            )
             consecutive_errors = 0
-        except (HttpError, json.JSONDecodeError, ValueError) as exc:
-            status_code = getattr(exc, "status_code", None)
-            if isinstance(status_code, int) and 400 <= status_code < 500 and status_code != 429:
+        except (HttpError, ValueError) as exc:
+            if _is_fatal_client_error(exc):
                 handle_api_error(exc)
             consecutive_errors += 1
-            remaining = args.timeout - (time.monotonic() - start_time)
-            if consecutive_errors >= max_consecutive_errors or remaining <= 0:
+            remaining = deadline - time.monotonic()
+            if consecutive_errors >= _POLL_MAX_CONSECUTIVE_ERRORS or remaining <= 0:
                 LOGGER.error(
                     "Giving up after %d consecutive polling failure(s): %s", consecutive_errors, exc
                 )
                 handle_api_error(exc)
-            sleep_for = min(sleep_interval, remaining)
-            LOGGER.warning(
+            _sleep_backoff(
+                remaining,
+                LOGGER.warning,
                 "Transient polling failure %d/%d (%s); retrying in %.1fs",
                 consecutive_errors,
-                max_consecutive_errors,
+                _POLL_MAX_CONSECUTIVE_ERRORS,
                 exc,
-                sleep_for,
             )
-            time.sleep(sleep_for)
-            sleep_interval = min(sleep_interval * 1.5, 10.0)
             continue
 
-        if status_val == "success":
-            remaining = args.timeout - (time.monotonic() - start_time)
-            _handle_valuesranks_success(record, args.output, remaining)
+        if status_val == _JOB_STATUS_SUCCESS:
+            _handle_valuesranks_success(record, args.output, deadline - time.monotonic())
             return
 
-        if status_val in ("failed", "error"):
+        if status_val in _JOB_STATUS_ERRORS:
             LOGGER.error(
                 "Job failed with status '%s': %s", status_val, record.get("message") or raw_text
             )
@@ -1140,19 +1161,24 @@ def cmd_valuesranks_status(args: argparse.Namespace) -> None:
                 write_text(args.output, raw_text)
             sys.exit(EXIT_ERROR)
 
-        remaining = args.timeout - (time.monotonic() - start_time)
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
             LOGGER.error("Job status '%s' exceeded timeout of %ss.", status_val, args.timeout)
             sys.exit(EXIT_ERROR)
-        sleep_for = min(sleep_interval, remaining)
-        LOGGER.debug("Job %s status=%s; polling again in %.1fs", args.job_id, status_val, sleep_for)
-        time.sleep(sleep_for)
-        sleep_interval = min(sleep_interval * 1.5, 10.0)
+        _sleep_backoff(
+            remaining,
+            LOGGER.debug,
+            "Job %s status=%s; polling again in %.1fs",
+            args.job_id,
+            status_val,
+        )
 
 
 def cmd_dashboard(args: argparse.Namespace) -> None:
     """Subcommand: generate interactive HTML dashboard from CLI output files."""
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    scripts_dir = os.path.dirname(os.path.abspath(__file__))
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
     try:
         from dashboard_builder import build_dashboard_html
     except ImportError as exc:  # pragma: no cover - packaging failure
@@ -1268,114 +1294,99 @@ def build_parser() -> argparse.ArgumentParser:
     non_neg_int = _int_range(min_val=0, name="value")
     score_int = _int_range(0, 1000, name="required_score")
     fdr_float = _float_range(0.0, 1.0, name="fdr")
-    pos_float = _float_range(0.0, min_exclusive=True, name="structure-timeout")
+    structure_timeout_float = _float_range(0.0, min_exclusive=True, name="structure-timeout")
+    env_api_key = os.getenv("STRING_API_KEY")
 
-    # 1. species
+    def add_query_args(sub: argparse.ArgumentParser, species_help: str = "NCBI Taxon ID") -> None:
+        sub.add_argument("--identifiers", "-i", nargs="+", required=True, help="List of identifiers or @filepath")
+        sub.add_argument("--species", "-s", type=pos_int, required=True, help=species_help)
+
+    def add_output_arg(sub: argparse.ArgumentParser, help_text: str = "Destination output file path") -> None:
+        sub.add_argument("--output", "-o", type=_non_empty_str, required=True, help=help_text)
+
+    def add_tabular_output(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument("--format", "-f", choices=_TABULAR_FORMATS, default="tsv", help="Output format")
+        add_output_arg(sub)
+
+    def add_api_key_arg(sub: argparse.ArgumentParser, help_text: str) -> None:
+        sub.add_argument("--api_key", default=env_api_key, help=help_text)
+
     p_species = subparsers.add_parser("species", help="Lookup NCBI Taxon ID for model organisms")
     p_species.add_argument("--query", "-q", type=str, help="Search query (common name, scientific name, or taxon ID)")
     p_species.set_defaults(func=cmd_species)
 
-    # 2. map
     p_map = subparsers.add_parser("map", help="Map identifiers to STRING IDs")
-    p_map.add_argument("--identifiers", "-i", nargs="+", required=True, help="List of identifiers or @filepath")
-    p_map.add_argument("--species", "-s", type=pos_int, required=True, help="NCBI Taxon ID")
+    add_query_args(p_map)
     p_map.add_argument("--echo_query", type=int, default=1, choices=[0, 1], help="Include query item in output")
     p_map.add_argument("--limit_to_best", action="store_true", help="Keep only best match per query")
-    p_map.add_argument("--format", "-f", choices=["tsv", "json"], default="tsv", help="Output format")
-    p_map.add_argument("--output", "-o", type=_non_empty_str, required=True, help="Destination output file path")
+    add_tabular_output(p_map)
     p_map.set_defaults(func=cmd_map)
 
-    # 3. network
     p_net = subparsers.add_parser("network", help="Retrieve interaction network for identifiers")
-    p_net.add_argument("--identifiers", "-i", nargs="+", required=True, help="List of identifiers or @filepath")
-    p_net.add_argument("--species", "-s", type=pos_int, required=True, help="NCBI Taxon ID")
+    add_query_args(p_net)
     p_net.add_argument("--required_score", type=score_int, default=400, help="Confidence threshold (0-1000)")
-    p_net.add_argument("--network_type", choices=["functional", "physical"], default="functional", help="Network type")
+    p_net.add_argument("--network_type", choices=_NETWORK_TYPES, default="functional", help="Network type")
     p_net.add_argument("--add_nodes", type=non_neg_int, default=0, help="Number of additional interactors to add")
-    p_net.add_argument("--format", "-f", choices=["tsv", "json"], default="tsv", help="Output format")
+    p_net.add_argument("--format", "-f", choices=_TABULAR_FORMATS, default="tsv", help="Output format")
     p_net.add_argument("--summary", action="store_true", help="Print summary statistics to stdout")
-    p_net.add_argument("--output", "-o", type=_non_empty_str, required=True, help="Destination output file path")
+    add_output_arg(p_net)
     p_net.set_defaults(func=cmd_network)
 
-    # 4. partners
     p_part = subparsers.add_parser("partners", help="Retrieve interaction partners for seed proteins")
-    p_part.add_argument("--identifiers", "-i", nargs="+", required=True, help="List of identifiers or @filepath")
-    p_part.add_argument("--species", "-s", type=pos_int, required=True, help="NCBI Taxon ID")
+    add_query_args(p_part)
     p_part.add_argument("--limit", type=pos_int, default=10, help="Maximum partners per seed protein")
     p_part.add_argument("--required_score", type=score_int, default=400, help="Confidence threshold (0-1000)")
-    p_part.add_argument("--network_type", choices=["functional", "physical"], default="functional", help="Network type")
-    p_part.add_argument("--format", "-f", choices=["tsv", "json"], default="tsv", help="Output format")
-    p_part.add_argument("--output", "-o", type=_non_empty_str, required=True, help="Destination output file path")
+    p_part.add_argument("--network_type", choices=_NETWORK_TYPES, default="functional", help="Network type")
+    add_tabular_output(p_part)
     p_part.set_defaults(func=cmd_partners)
 
-    # 5. ppi-enrichment
     p_ppi = subparsers.add_parser("ppi-enrichment", help="Calculate PPI network statistical enrichment")
-    p_ppi.add_argument("--identifiers", "-i", nargs="+", required=True, help="List of identifiers or @filepath")
-    p_ppi.add_argument("--species", "-s", type=pos_int, required=True, help="NCBI Taxon ID")
+    add_query_args(p_ppi)
     p_ppi.add_argument("--required_score", type=score_int, default=400, help="Confidence threshold (0-1000)")
-    p_ppi.add_argument("--format", "-f", choices=["tsv", "json"], default="tsv", help="Output format")
-    p_ppi.add_argument("--output", "-o", type=_non_empty_str, required=True, help="Destination output file path")
+    add_tabular_output(p_ppi)
     p_ppi.set_defaults(func=cmd_ppi_enrichment)
 
-    # 6. enrichment
     p_enr = subparsers.add_parser("enrichment", help="Calculate functional enrichment (GO, KEGG, Reactome)")
-    p_enr.add_argument("--identifiers", "-i", nargs="+", required=True, help="List of identifiers or @filepath")
-    p_enr.add_argument("--species", "-s", type=pos_int, required=True, help="NCBI Taxon ID")
+    add_query_args(p_enr)
     p_enr.add_argument("--category", type=str, help="Filter category (e.g. Process, Component, Function, KEGG, Reactome)")
     p_enr.add_argument("--fdr", type=fdr_float, help="FDR significance threshold (0.0-1.0, e.g. 0.05)")
     p_enr.add_argument("--limit", type=pos_int, help="Limit to top N enriched terms (>= 1)")
     p_enr.add_argument("--summary", action="store_true", help="Print top 5 enriched terms to stdout")
-    p_enr.add_argument("--format", "-f", choices=["tsv", "json"], default="tsv", help="Output format")
-    p_enr.add_argument("--output", "-o", type=_non_empty_str, required=True, help="Destination output file path")
+    add_tabular_output(p_enr)
     p_enr.set_defaults(func=cmd_enrichment)
 
-    # 7. functional-terms
     p_ft = subparsers.add_parser("functional-terms", help="Search functional terms by description or ID")
     p_ft.add_argument("--term_text", required=True, help="Search text (e.g. 'Melanoma' or 'GO:0008543')")
     p_ft.add_argument("--species", "-s", type=pos_int, default=9606, help="NCBI Taxon ID (default: 9606)")
     p_ft.add_argument("--limit", type=pos_int, default=100, help="Maximum terms to return")
-    p_ft.add_argument("--format", "-f", choices=["tsv", "json"], default="tsv", help="Output format")
-    p_ft.add_argument("--output", "-o", type=_non_empty_str, required=True, help="Destination output file path")
+    add_tabular_output(p_ft)
     p_ft.set_defaults(func=cmd_functional_terms)
 
-    # 8. functional-annotation
     p_fa = subparsers.add_parser("functional-annotation", help="Retrieve functional annotations for proteins")
-    p_fa.add_argument("--identifiers", "-i", nargs="+", required=True, help="List of identifiers or @filepath")
-    p_fa.add_argument("--species", "-s", type=pos_int, required=True, help="NCBI Taxon ID")
+    add_query_args(p_fa)
     p_fa.add_argument("--allow_pubmed", type=int, default=0, choices=[0, 1], help="Include PubMed textmining annotations")
-    p_fa.add_argument("--format", "-f", choices=["tsv", "json"], default="tsv", help="Output format")
-    p_fa.add_argument("--output", "-o", type=_non_empty_str, required=True, help="Destination output file path")
+    add_tabular_output(p_fa)
     p_fa.set_defaults(func=cmd_functional_annotation)
 
-    # 9. homology & homology-best
-    p_hom = subparsers.add_parser("homology", help="Retrieve cross-species homology data")
-    p_hom.add_argument("--identifiers", "-i", nargs="+", required=True, help="List of identifiers or @filepath")
-    p_hom.add_argument("--species", "-s", type=pos_int, required=True, help="Primary NCBI Taxon ID")
-    p_hom.add_argument("--species_b", type=str, help="Target species Taxon ID (or comma-separated IDs)")
-    p_hom.add_argument("--format", "-f", choices=["tsv", "json"], default="tsv", help="Output format")
-    p_hom.add_argument("--output", "-o", type=_non_empty_str, required=True, help="Destination output file path")
-    p_hom.set_defaults(func=cmd_homology)
+    for cmd_name, cmd_help, handler in (
+        ("homology", "Retrieve cross-species homology data", cmd_homology),
+        ("homology-best", "Retrieve best cross-species homology matches", cmd_homology_best),
+    ):
+        p_hom = subparsers.add_parser(cmd_name, help=cmd_help)
+        add_query_args(p_hom, species_help="Primary NCBI Taxon ID")
+        p_hom.add_argument("--species_b", type=str, help="Target species Taxon ID (or comma-separated IDs)")
+        add_tabular_output(p_hom)
+        p_hom.set_defaults(func=handler)
 
-    p_homb = subparsers.add_parser("homology-best", help="Retrieve best cross-species homology matches")
-    p_homb.add_argument("--identifiers", "-i", nargs="+", required=True, help="List of identifiers or @filepath")
-    p_homb.add_argument("--species", "-s", type=pos_int, required=True, help="Primary NCBI Taxon ID")
-    p_homb.add_argument("--species_b", type=str, help="Target species Taxon ID (or comma-separated IDs)")
-    p_homb.add_argument("--format", "-f", choices=["tsv", "json"], default="tsv", help="Output format")
-    p_homb.add_argument("--output", "-o", type=_non_empty_str, required=True, help="Destination output file path")
-    p_homb.set_defaults(func=cmd_homology_best)
-
-    # 10. image
     p_img = subparsers.add_parser("image", help="Generate network visualization image (PNG or SVG)")
-    p_img.add_argument("--identifiers", "-i", nargs="+", required=True, help="List of identifiers or @filepath")
-    p_img.add_argument("--species", "-s", type=pos_int, required=True, help="NCBI Taxon ID")
+    add_query_args(p_img)
     p_img.add_argument("--format", "-f", choices=["image", "highres_image", "svg"], default="image", help="Image format")
     p_img.add_argument("--network_flavor", choices=["evidence", "confidence", "actions"], default="evidence", help="Edge style")
     p_img.add_argument("--add_color_nodes", type=non_neg_int, default=0, help="Number of white neighbor nodes to add")
     p_img.add_argument("--hide_node_labels", action="store_true", help="Hide protein labels on nodes")
-    p_img.add_argument("--output", "-o", type=_non_empty_str, required=True, help="Destination output file path (.png or .svg)")
+    add_output_arg(p_img, "Destination output file path (.png or .svg)")
     p_img.set_defaults(func=cmd_image)
 
-    # 11. valuesranks workflow
     p_vr_k = subparsers.add_parser("valuesranks-key", help="Fetch anonymous API key for valuesranks analysis")
     p_vr_k.add_argument("--output", "-o", type=_non_empty_str, help="Optional output path to save key JSON")
     p_vr_k.set_defaults(func=cmd_valuesranks_key)
@@ -1383,11 +1394,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vr_s = subparsers.add_parser("valuesranks-submit", help="Submit ranked expression dataset for GSEA-style enrichment")
     p_vr_s.add_argument("--input_file", required=True, help="Path to TSV file with columns: identifier, numeric_score")
     p_vr_s.add_argument("--species", "-s", type=pos_int, required=True, help="NCBI Taxon ID")
-    p_vr_s.add_argument(
-        "--api_key",
-        default=os.getenv("STRING_API_KEY"),
-        help="API key from valuesranks-key (default: STRING_API_KEY environment variable)",
-    )
+    add_api_key_arg(p_vr_s, "API key from valuesranks-key (default: STRING_API_KEY environment variable)")
     p_vr_s.add_argument("--ge_fdr", type=fdr_float, default=0.05, help="Genome-wide FDR threshold (default: 0.05)")
     p_vr_s.add_argument(
         "--rank_direction",
@@ -1399,22 +1406,17 @@ def build_parser() -> argparse.ArgumentParser:
             "1 the high-value tail, 0 both (STRING default)"
         ),
     )
-    p_vr_s.add_argument("--output", "-o", type=_non_empty_str, required=True, help="Destination output file path for job metadata JSON")
+    add_output_arg(p_vr_s, "Destination output file path for job metadata JSON")
     p_vr_s.set_defaults(func=cmd_valuesranks_submit)
 
     p_vr_st = subparsers.add_parser("valuesranks-status", help="Check status or wait for valuesranks analysis completion")
     p_vr_st.add_argument("--job_id", required=True, help="Job ID returned from valuesranks-submit")
-    p_vr_st.add_argument(
-        "--api_key",
-        default=os.getenv("STRING_API_KEY"),
-        help="API key used during job submission (default: STRING_API_KEY environment variable)",
-    )
+    add_api_key_arg(p_vr_st, "API key used during job submission (default: STRING_API_KEY environment variable)")
     p_vr_st.add_argument("--wait", action="store_true", help="Poll until job finishes and download final TSV results")
     p_vr_st.add_argument("--timeout", type=pos_int, default=300, help="Maximum seconds to wait (default: 300)")
-    p_vr_st.add_argument("--output", "-o", type=_non_empty_str, required=True, help="Destination output file path")
+    add_output_arg(p_vr_st)
     p_vr_st.set_defaults(func=cmd_valuesranks_status)
 
-    # 12. dashboard
     p_dash = subparsers.add_parser("dashboard", help="Generate standalone interactive HTML dashboard")
     p_dash.add_argument("--title", default="STRING Database Analysis Dashboard", help="Dashboard title")
     p_dash.add_argument("--map_file", help="Path to mapped proteins TSV/JSON")
@@ -1432,11 +1434,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_dash.add_argument(
         "--structure-timeout",
         dest="structure_timeout",
-        type=pos_float,
+        type=structure_timeout_float,
         default=10.0,
         help="Per-request timeout in seconds for UniProt/AlphaFold/RCSB lookups (default: 10)",
     )
-    p_dash.add_argument("--output", "-o", type=_non_empty_str, required=True, help="Destination output HTML file (e.g. dashboard.html)")
+    add_output_arg(p_dash, "Destination output HTML file (e.g. dashboard.html)")
     p_dash.set_defaults(func=cmd_dashboard)
 
     return parser
@@ -1446,7 +1448,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     _configure_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
-    configure_logging(getattr(args, "log_level", "INFO"))
+    configure_logging(args.log_level)
     ensure_license_check()
     args.func(args)
 
