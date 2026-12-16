@@ -5,6 +5,7 @@ anti-fabrication guarantees: no hardcoded fallback identifiers, no procedurally
 generated structures, and an embedded payload that matches its source files.
 """
 
+from html.parser import HTMLParser
 import json
 import os
 import re
@@ -23,7 +24,7 @@ from dashboard_builder import (
     parse_tsv,
     resolve_protein_annotation,
 )
-from harness import live_string, live_uniprot, run_cli
+from harness import REPO_ROOT, live_string, live_uniprot, run_cli
 
 SEED_GENES = ["TP53", "MDM2", "CDKN1A", "RB1", "ATM"]
 APP_DATA_RE = re.compile(r"const appData = (\{.*?\});\n", re.S)
@@ -42,6 +43,47 @@ def extract_app_data(html: str) -> dict:
     match = APP_DATA_RE.search(html)
     assert match, "dashboard does not embed an appData payload"
     return json.loads(match.group(1))
+
+
+class _ThemeSelectorParser(HTMLParser):
+    """Extract the #themeSelector container, its buttons, SVG counts, and text nodes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.selector_depth = 0
+        self.selector_attrs: dict[str, str] = {}
+        self.current_btn: dict | None = None
+        self.buttons: list[dict] = []
+        self.selector_outer_text: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = {k: (v or "") for k, v in attrs}
+        if self.selector_depth == 0:
+            if attr_map.get("id") == "themeSelector":
+                self.selector_depth = 1
+                self.selector_attrs = attr_map
+            return
+        self.selector_depth += 1
+        if tag == "button":
+            self.current_btn = {"attrs": attr_map, "svg_count": 0, "text": []}
+            self.buttons.append(self.current_btn)
+        elif tag == "svg" and self.current_btn is not None:
+            self.current_btn["svg_count"] += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.selector_depth == 0:
+            return
+        if tag == "button" and self.current_btn is not None:
+            self.current_btn = None
+        self.selector_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self.selector_depth == 0:
+            return
+        if self.current_btn is not None:
+            self.current_btn["text"].append(data)
+        else:
+            self.selector_outer_text.append(data)
 
 
 class TestPdbParsing(unittest.TestCase):
@@ -73,28 +115,37 @@ class TestPdbParsing(unittest.TestCase):
 class TestOfflineDashboard(unittest.TestCase):
     """Deterministic build (--no-fetch-structures) from files written by the CLI."""
 
+    def _write_text(self, name: str, content: str, *, encoding: str = "utf-8") -> str:
+        path = os.path.join(self._tmp.name, name)
+        with open(path, "w", encoding=encoding) as handle:
+            handle.write(content)
+        return path
+
+    def _write_json(self, name: str, payload: object) -> str:
+        path = os.path.join(self._tmp.name, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        return path
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="dash_offline_")
         self.addCleanup(self._tmp.cleanup)
-        self.map_file = os.path.join(self._tmp.name, "map.tsv")
-        self.net_file = os.path.join(self._tmp.name, "net.tsv")
-        self.ppi_file = os.path.join(self._tmp.name, "ppi.tsv")
-        with open(self.map_file, "w", encoding="utf-8") as handle:
-            handle.write(
-                "queryItem\tqueryIndex\tstringId\tncbiTaxonId\ttaxonName\tpreferredName\tannotation\n"
-                "GENE_A\t0\t9606.ENSPTEST1\t9606\tHomo sapiens\tGENE_A\tdescription A\n"
-                "GENE_B\t1\t9606.ENSPTEST2\t9606\tHomo sapiens\tGENE_B\tdescription B\n"
-            )
-        with open(self.net_file, "w", encoding="utf-8") as handle:
-            handle.write(
-                "stringId_A\tstringId_B\tpreferredName_A\tpreferredName_B\tscore\tescore\tdscore\ttscore\tascore\n"
-                "9606.ENSPTEST1\t9606.ENSPTEST2\tGENE_A\tGENE_B\t0.912\t0.8\t0.7\t0.6\t0.5\n"
-            )
-        with open(self.ppi_file, "w", encoding="utf-8") as handle:
-            handle.write(
-                "number_of_nodes\tnumber_of_edges\taverage_node_degree\texpected_number_of_edges\tp_value\n"
-                "2\t1\t1.0\t0.3\t1.5e-04\n"
-            )
+        self.map_file = self._write_text(
+            "map.tsv",
+            "queryItem\tqueryIndex\tstringId\tncbiTaxonId\ttaxonName\tpreferredName\tannotation\n"
+            "GENE_A\t0\t9606.ENSPTEST1\t9606\tHomo sapiens\tGENE_A\tdescription A\n"
+            "GENE_B\t1\t9606.ENSPTEST2\t9606\tHomo sapiens\tGENE_B\tdescription B\n",
+        )
+        self.net_file = self._write_text(
+            "net.tsv",
+            "stringId_A\tstringId_B\tpreferredName_A\tpreferredName_B\tscore\tescore\tdscore\ttscore\tascore\n"
+            "9606.ENSPTEST1\t9606.ENSPTEST2\tGENE_A\tGENE_B\t0.912\t0.8\t0.7\t0.6\t0.5\n",
+        )
+        self.ppi_file = self._write_text(
+            "ppi.tsv",
+            "number_of_nodes\tnumber_of_edges\taverage_node_degree\texpected_number_of_edges\tp_value\n"
+            "2\t1\t1.0\t0.3\t1.5e-04\n",
+        )
 
     def build(self, **kwargs) -> str:
         return build_dashboard_html(fetch_structures=False, **kwargs)
@@ -152,12 +203,11 @@ class TestOfflineDashboard(unittest.TestCase):
 
     def test_script_breakout_and_metric_xss_are_escaped(self):
         malicious_title = '</script><script>alert("xss")</script>\u2028\u2029'
-        xss_ppi = os.path.join(self._tmp.name, "xss_ppi.tsv")
-        with open(xss_ppi, "w", encoding="utf-8") as handle:
-            handle.write(
-                "number_of_nodes\tnumber_of_edges\taverage_node_degree\texpected_number_of_edges\tp_value\n"
-                "2\t<svg/onload=alert(1)>\t1.0\t<b>0.3</b>\t0.01\n"
-            )
+        xss_ppi = self._write_text(
+            "xss_ppi.tsv",
+            "number_of_nodes\tnumber_of_edges\taverage_node_degree\texpected_number_of_edges\tp_value\n"
+            "2\t<svg/onload=alert(1)>\t1.0\t<b>0.3</b>\t0.01\n",
+        )
         html = self.build(map_file=self.map_file, ppi_file=xss_ppi, title=malicious_title)
         self.assertNotIn("</script><script>alert", html)
         self.assertNotIn("<svg/onload=alert(1)>", html)
@@ -177,64 +227,56 @@ class TestOfflineDashboard(unittest.TestCase):
         self.assertIn("functional_enrichment.csv", html)
 
     def test_json_input_parity_with_tsv(self):
-        map_json = os.path.join(self._tmp.name, "map.json")
-        net_json = os.path.join(self._tmp.name, "net.json")
-        ppi_json = os.path.join(self._tmp.name, "ppi.json")
-        enr_json = os.path.join(self._tmp.name, "enrichment.json")
-        with open(map_json, "w", encoding="utf-8") as handle:
-            json.dump([
-                {
-                    "queryItem": "GENE_A",
-                    "queryIndex": 0,
-                    "stringId": "9606.ENSPTEST1",
-                    "ncbiTaxonId": 9606,
-                    "taxonName": "Homo sapiens",
-                    "preferredName": "GENE_A",
-                    "annotation": "description A",
-                },
-                {
-                    "queryItem": "GENE_B",
-                    "queryIndex": 1,
-                    "stringId": "9606.ENSPTEST2",
-                    "ncbiTaxonId": 9606,
-                    "taxonName": "Homo sapiens",
-                    "preferredName": "GENE_B",
-                    "annotation": "description B",
-                },
-            ], handle)
-        with open(net_json, "w", encoding="utf-8") as handle:
-            json.dump([
-                {
-                    "stringId_A": "9606.ENSPTEST1",
-                    "stringId_B": "9606.ENSPTEST2",
-                    "preferredName_A": "GENE_A",
-                    "preferredName_B": "GENE_B",
-                    "score": 0.912,
-                    "escore": 0.8,
-                    "dscore": 0.7,
-                    "tscore": 0.6,
-                    "ascore": 0.5,
-                },
-            ], handle)
-        with open(ppi_json, "w", encoding="utf-8") as handle:
-            json.dump([{
-                "number_of_nodes": 2,
-                "number_of_edges": 1,
-                "average_node_degree": 1.0,
-                "expected_number_of_edges": 0.3,
-                "p_value": 1.5e-4,
-            }], handle)
-        with open(enr_json, "w", encoding="utf-8") as handle:
-            json.dump([{
-                "category": "KEGG",
-                "term": "hsa04115",
-                "description": "p53 signaling pathway",
-                "fdr": 0.001,
-                "p_value": 0.0001,
-                "number_of_genes": 2,
-                "inputGenes": ["9606.ENSPTEST1", "9606.ENSPTEST2"],
-                "preferredNames": ["GENE_A", "GENE_B"],
-            }], handle)
+        map_json = self._write_json("map.json", [
+            {
+                "queryItem": "GENE_A",
+                "queryIndex": 0,
+                "stringId": "9606.ENSPTEST1",
+                "ncbiTaxonId": 9606,
+                "taxonName": "Homo sapiens",
+                "preferredName": "GENE_A",
+                "annotation": "description A",
+            },
+            {
+                "queryItem": "GENE_B",
+                "queryIndex": 1,
+                "stringId": "9606.ENSPTEST2",
+                "ncbiTaxonId": 9606,
+                "taxonName": "Homo sapiens",
+                "preferredName": "GENE_B",
+                "annotation": "description B",
+            },
+        ])
+        net_json = self._write_json("net.json", [
+            {
+                "stringId_A": "9606.ENSPTEST1",
+                "stringId_B": "9606.ENSPTEST2",
+                "preferredName_A": "GENE_A",
+                "preferredName_B": "GENE_B",
+                "score": 0.912,
+                "escore": 0.8,
+                "dscore": 0.7,
+                "tscore": 0.6,
+                "ascore": 0.5,
+            },
+        ])
+        ppi_json = self._write_json("ppi.json", [{
+            "number_of_nodes": 2,
+            "number_of_edges": 1,
+            "average_node_degree": 1.0,
+            "expected_number_of_edges": 0.3,
+            "p_value": 1.5e-4,
+        }])
+        enr_json = self._write_json("enrichment.json", [{
+            "category": "KEGG",
+            "term": "hsa04115",
+            "description": "p53 signaling pathway",
+            "fdr": 0.001,
+            "p_value": 0.0001,
+            "number_of_genes": 2,
+            "inputGenes": ["9606.ENSPTEST1", "9606.ENSPTEST2"],
+            "preferredNames": ["GENE_A", "GENE_B"],
+        }])
 
         html = self.build(
             map_file=map_json, network_file=net_json, ppi_file=ppi_json, enrichment_file=enr_json
@@ -249,9 +291,7 @@ class TestOfflineDashboard(unittest.TestCase):
         self.assertEqual(app["enrichment"][0]["inputGenes"], "GENE_A,GENE_B")
 
     def test_malformed_json_fails_loudly(self):
-        bad_json = os.path.join(self._tmp.name, "bad.json")
-        with open(bad_json, "w", encoding="utf-8") as handle:
-            handle.write("{not valid json")
+        bad_json = self._write_text("bad.json", "{not valid json")
         with self.assertRaises(json.JSONDecodeError):
             parse_ppi_stats(bad_json)
         with self.assertRaises(json.JSONDecodeError):
@@ -262,47 +302,45 @@ class TestOfflineDashboard(unittest.TestCase):
         self.assertFalse(os.path.exists(out))
 
     def test_parse_tsv_handles_bom_and_unmatched_quotes(self):
-        path = os.path.join(self._tmp.name, "quoted_bom.tsv")
-        with open(path, "w", encoding="utf-8-sig") as handle:
-            handle.write("preferredName\tannotation\n")
-            handle.write('GENE_A\t"unmatched quote in description\n')
-            handle.write("GENE_B\tnormal description\n")
-            handle.write("GENE_C\tanother row\n")
+        path = self._write_text(
+            "quoted_bom.tsv",
+            'preferredName\tannotation\n'
+            'GENE_A\t"unmatched quote in description\n'
+            'GENE_B\tnormal description\n'
+            'GENE_C\tanother row\n',
+            encoding="utf-8-sig",
+        )
         header, rows = parse_tsv(path)
         self.assertEqual(header, ["preferredName", "annotation"])
         self.assertEqual([r["preferredName"] for r in rows], ["GENE_A", "GENE_B", "GENE_C"])
 
     def test_non_numeric_and_non_finite_edge_subscores_do_not_crash(self):
-        bad_net = os.path.join(self._tmp.name, "bad_scores.tsv")
-        with open(bad_net, "w", encoding="utf-8") as handle:
-            handle.write(
-                "stringId_A\tstringId_B\tpreferredName_A\tpreferredName_B\tscore\tescore\tdscore\ttscore\tascore\n"
-                "A\tB\tGENE_A\tGENE_B\tNaN\tNA\tinf\t-inf\t0.5\n"
-            )
+        bad_net = self._write_text(
+            "bad_scores.tsv",
+            "stringId_A\tstringId_B\tpreferredName_A\tpreferredName_B\tscore\tescore\tdscore\ttscore\tascore\n"
+            "A\tB\tGENE_A\tGENE_B\tNaN\tNA\tinf\t-inf\t0.5\n",
+        )
         html = self.build(map_file=self.map_file, network_file=bad_net)
         app = extract_app_data(html)
         edge = app["edges"][0]
         self.assertEqual((edge["score"], edge["escore"], edge["dscore"], edge["tscore"], edge["ascore"]), (0.0, 0.0, 0.0, 0.0, 0.5))
 
     def test_dynamic_species_ppi_and_enrichment_headers(self):
-        mouse_map = os.path.join(self._tmp.name, "mouse_map.tsv")
-        nonsig_ppi = os.path.join(self._tmp.name, "nonsig_ppi.tsv")
-        enr_file = os.path.join(self._tmp.name, "enr.tsv")
-        with open(mouse_map, "w", encoding="utf-8") as handle:
-            handle.write(
-                "queryItem\tqueryIndex\tstringId\tncbiTaxonId\ttaxonName\tpreferredName\tannotation\n"
-                "Trp53\t0\t10090.ENSMUSP00000104298\t10090\tMus musculus\tTrp53\tCellular tumor antigen p53\n"
-            )
-        with open(nonsig_ppi, "w", encoding="utf-8") as handle:
-            handle.write(
-                "number_of_nodes\tnumber_of_edges\taverage_node_degree\texpected_number_of_edges\tp_value\n"
-                "1\t0\t0.0\t0.0\t0.99\n"
-            )
-        with open(enr_file, "w", encoding="utf-8") as handle:
-            handle.write(
-                "category\tterm\tdescription\tfdr\tp_value\tnumber_of_genes\tpreferredNames\n"
-                "Process\tGO:0001\ttest term\t0.42\t0.1\t1\tTrp53\n"
-            )
+        mouse_map = self._write_text(
+            "mouse_map.tsv",
+            "queryItem\tqueryIndex\tstringId\tncbiTaxonId\ttaxonName\tpreferredName\tannotation\n"
+            "Trp53\t0\t10090.ENSMUSP00000104298\t10090\tMus musculus\tTrp53\tCellular tumor antigen p53\n",
+        )
+        nonsig_ppi = self._write_text(
+            "nonsig_ppi.tsv",
+            "number_of_nodes\tnumber_of_edges\taverage_node_degree\texpected_number_of_edges\tp_value\n"
+            "1\t0\t0.0\t0.0\t0.99\n",
+        )
+        enr_file = self._write_text(
+            "enr.tsv",
+            "category\tterm\tdescription\tfdr\tp_value\tnumber_of_genes\tpreferredNames\n"
+            "Process\tGO:0001\ttest term\t0.42\t0.1\t1\tTrp53\n",
+        )
         html = self.build(map_file=mouse_map, ppi_file=nonsig_ppi, enrichment_file=enr_file)
         self.assertIn("Mus musculus (NCBI: 10090)", html)
         self.assertNotIn("Homo sapiens (NCBI: 9606)", html)
@@ -318,9 +356,7 @@ class TestOfflineDashboard(unittest.TestCase):
         self.assertIn("No enrichment terms loaded", minimal)
 
     def test_http_get_blocks_file_ssrf_redirects_and_bad_timeouts(self):
-        secret_file = os.path.join(self._tmp.name, "secret.txt")
-        with open(secret_file, "w", encoding="utf-8") as handle:
-            handle.write("TOP_SECRET_LOCAL_DATA")
+        secret_file = self._write_text("secret.txt", "TOP_SECRET_LOCAL_DATA")
         # file://, plaintext http://, unapproved hosts, and embedded credentials must return None
         for url in (
             f"file://{secret_file}",
@@ -351,6 +387,63 @@ class TestOfflineDashboard(unittest.TestCase):
                     _http_get("https://rest.uniprot.org/uniprotkb/P04637", timeout=bad_timeout)
                 with self.assertRaises(ValueError):
                     build_dashboard_html(map_file=self.map_file, fetch_structures=False, structure_timeout=bad_timeout)
+
+    def _assert_icon_only_theme_selector(self, html_doc: str) -> None:
+        parser = _ThemeSelectorParser()
+        parser.feed(html_doc)
+
+        self.assertEqual(parser.selector_attrs.get("role"), "group")
+        self.assertEqual(parser.selector_attrs.get("aria-label"), "Color theme")
+        self.assertEqual("".join(parser.selector_outer_text).strip(), "")
+        self.assertEqual(
+            [btn["attrs"].get("id") for btn in parser.buttons],
+            ["themeBtnLight", "themeBtnDark", "themeBtnSystem"],
+        )
+        self.assertEqual(
+            [btn["attrs"].get("data-theme") for btn in parser.buttons],
+            ["light", "dark", "system"],
+        )
+        for btn in parser.buttons:
+            self.assertEqual(btn["attrs"].get("type"), "button")
+            self.assertIn("theme-selector-btn", btn["attrs"].get("class", "").split())
+            self.assertEqual(btn["attrs"].get("aria-pressed"), "false")
+            self.assertTrue(btn["attrs"].get("aria-label"))
+            self.assertTrue(btn["attrs"].get("title"))
+            self.assertEqual(btn["svg_count"], 1)
+            self.assertEqual("".join(btn["text"]).strip(), "", "theme buttons must be icon-only with zero visible text")
+
+        # Legacy 1-button toggle removed and no inline onclick handlers
+        self.assertNotIn("themeToggle", html_doc)
+        self.assertNotIn("theme-toggle-btn", html_doc)
+        self.assertNotIn("onclick=", html_doc)
+
+        # CSS selectors for data-theme must be scoped to :root so buttons do not match
+        style_match = re.search(r"<style>(.*?)</style>", html_doc, re.S)
+        self.assertIsNotNone(style_match)
+        style_css = style_match.group(1)
+        self.assertIn(':root[data-theme="dark"]', style_css)
+        self.assertIsNone(re.search(r'(?<!:root)(?<!html)\[data-theme="', style_css))
+
+        # Anti-FOUC head init, localStorage persistence, and live system preference listener
+        head_match = re.search(r"<head>(.*?)</head>", html_doc, re.S)
+        self.assertIsNotNone(head_match)
+        self.assertIn("prefers-color-scheme: dark", head_match.group(1))
+        self.assertIn("localStorage.getItem('string-dashboard-theme')", head_match.group(1))
+        self.assertIn("addEventListener('change'", html_doc)
+        apply_match = re.search(r"function applyTheme\b.*?\n  \}", html_doc, re.S)
+        self.assertIsNotNone(apply_match)
+        self.assertIn("renderBubblePlot()", apply_match.group(0))
+
+    def test_icon_only_three_way_theme_selector_generated_and_committed(self):
+        generated_html = self.build(map_file=self.map_file, network_file=self.net_file, ppi_file=self.ppi_file)
+        with self.subTest(source="generated"):
+            self._assert_icon_only_theme_selector(generated_html)
+
+        committed_path = os.path.join(REPO_ROOT, "results", "dashboard.html")
+        with open(committed_path, "r", encoding="utf-8") as handle:
+            committed_html = handle.read()
+        with self.subTest(source="committed"):
+            self._assert_icon_only_theme_selector(committed_html)
 
 
 @live_uniprot

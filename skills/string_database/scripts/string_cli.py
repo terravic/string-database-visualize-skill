@@ -25,6 +25,7 @@ import heapq
 import json
 import logging
 import math
+import operator
 import os
 import sys
 import time
@@ -56,7 +57,9 @@ _POLL_REQUEST_CAP = 30.0
 _SINGLE_STATUS_TIMEOUT_CAP = 60.0
 _POLL_MAX_CONSECUTIVE_ERRORS = 5
 _JOB_STATUS_SUCCESS = "success"
-_JOB_STATUS_ERRORS = frozenset({"failed", "error"})
+_JOB_STATUS_ERROR = "error"
+_JOB_STATUS_ERRORS = frozenset({"failed", _JOB_STATUS_ERROR})
+_DASHBOARD_INPUT_KEYS = ("map_file", "network_file", "ppi_file", "enrichment_file")
 
 _T = TypeVar("_T")
 
@@ -205,11 +208,31 @@ def _iter_tsv_rows(filepath: str) -> Iterator[Tuple[int, List[str]]]:
     with open(filepath, "r", encoding="utf-8-sig", newline="") as f:
         reader = csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE)
         for line_num, row in enumerate(reader, 1):
-            if not row or all(not c.strip() for c in row):
+            if not row:
                 continue
-            if row[0].strip().startswith("#"):
+            first = row[0].strip()
+            if not first and all(not c or c.isspace() for c in row[1:]):
+                continue
+            if first.startswith("#"):
                 continue
             yield line_num, row
+
+
+@contextlib.contextmanager
+def _input_file_guard(filepath: str, label: str) -> Iterator[None]:
+    """Translate missing/unreadable input file errors into clean CLI exits."""
+    try:
+        yield
+    except (FileNotFoundError, IsADirectoryError):
+        LOGGER.error("%s not found: %s", label, filepath)
+        sys.exit(EXIT_ERROR)
+    except OSError as exc:
+        # Windows raises PermissionError instead of IsADirectoryError when opening a directory.
+        if os.path.isdir(filepath):
+            LOGGER.error("%s not found: %s", label, filepath)
+        else:
+            LOGGER.error("Could not read %s %s: %s", label.lower(), filepath, exc)
+        sys.exit(EXIT_ERROR)
 
 
 def _select_identifier_column(header_cols: Sequence[str]) -> int:
@@ -226,7 +249,7 @@ def _read_identifier_file(filepath: str) -> List[str]:
     values: List[str] = []
     first_payload_line = True
     id_col = 0
-    try:
+    with _input_file_guard(filepath, "Identifier file"):
         for _, fields in _iter_tsv_rows(filepath):
             first_field = fields[0].strip()
             if first_payload_line:
@@ -238,15 +261,6 @@ def _read_identifier_file(filepath: str) -> List[str]:
             value = fields[id_col].strip() if len(fields) > id_col else ""
             if value:
                 values.append(value)
-    except (FileNotFoundError, IsADirectoryError):
-        LOGGER.error("Identifier file not found: %s", filepath)
-        sys.exit(EXIT_ERROR)
-    except OSError as exc:
-        if os.path.isdir(filepath):
-            LOGGER.error("Identifier file not found: %s", filepath)
-        else:
-            LOGGER.error("Could not read identifier file %s: %s", filepath, exc)
-        sys.exit(EXIT_ERROR)
     return values
 
 
@@ -453,10 +467,8 @@ def _validate_enrichment_filters(fdr: Optional[float], limit: Optional[int]) -> 
 
 def _rank_enrichment(scored: Iterable[Tuple[float, _T]], limit: Optional[int]) -> List[_T]:
     """Order ``(fdr, item)`` pairs ascending by FDR, keeping at most ``limit`` when specified."""
-    if limit is not None:
-        ordered = heapq.nsmallest(limit, scored, key=lambda item: item[0])
-    else:
-        ordered = sorted(scored, key=lambda item: item[0])
+    key_fn = operator.itemgetter(0)
+    ordered = heapq.nsmallest(limit, scored, key=key_fn) if limit is not None else sorted(scored, key=key_fn)
     return [item for _, item in ordered]
 
 
@@ -493,6 +505,8 @@ def filter_enrichment_rows(
     fdr_idx = columns.get("fdr")
     target = category.strip().lower() if category else None
     if target and cat_idx is None:
+        return []
+    if fdr is not None and fdr < 1.0 and fdr_idx is None:
         return []
     needed = [idx for idx in (cat_idx if target else None, fdr_idx) if idx is not None]
     maxsplit = max(needed) + 1 if needed else 0
@@ -532,17 +546,19 @@ def filter_enrichment_records(
     return _rank_enrichment(_iter_scored(), limit)
 
 
-def _summarize_network(
-    entries: Iterable[Tuple[Sequence[Any], Tuple[bool, Any]]],
-    edge_count: int,
-) -> Dict[str, Any]:
-    """Accumulate unique node count and mean confidence score without retaining all scores."""
+def _summarize_network(entries: Iterable[Tuple[Any, Any, Any]]) -> Dict[str, Any]:
+    """Accumulate unique node count, edge count, and mean confidence score in a single pass."""
     nodes: set = set()
+    edge_count = 0
     score_sum = 0.0
     score_count = 0
-    for edge_nodes, (has_score, raw_score) in entries:
-        nodes.update(edge_nodes)
-        if not has_score:
+    for id_a, id_b, raw_score in entries:
+        edge_count += 1
+        if id_a is not None:
+            nodes.add(id_a)
+        if id_b is not None:
+            nodes.add(id_b)
+        if raw_score is None:
             continue
         try:
             score_sum += float(raw_score)
@@ -564,24 +580,25 @@ def summarize_network_rows(header: Sequence[str], rows: Sequence[str]) -> Dict[s
     score_idx = columns.get("score")
     maxsplit = max(idx for idx in (ida_idx, idb_idx, score_idx) if idx is not None) + 1
 
-    def _iter_entries() -> Iterator[Tuple[List[str], Tuple[bool, Any]]]:
+    def _iter_entries() -> Iterator[Tuple[Any, Any, Any]]:
         for row in rows:
             cols = row.split("\t", maxsplit)
-            edge_nodes = [cols[idx] for idx in (ida_idx, idb_idx) if len(cols) > idx]
-            has_score = score_idx is not None and len(cols) > score_idx
-            yield edge_nodes, (has_score, cols[score_idx] if has_score else None)
+            n = len(cols)
+            yield (
+                cols[ida_idx] if n > ida_idx else None,
+                cols[idb_idx] if n > idb_idx else None,
+                cols[score_idx] if score_idx is not None and n > score_idx else None,
+            )
 
-    return _summarize_network(_iter_entries(), len(rows))
+    return _summarize_network(_iter_entries())
 
 
 def summarize_network_records(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """JSON counterpart of :func:`summarize_network_rows`."""
-    def _iter_entries() -> Iterator[Tuple[List[Any], Tuple[bool, Any]]]:
-        for edge in records:
-            edge_nodes = [edge[key] for key in ("stringId_A", "stringId_B") if key in edge]
-            yield edge_nodes, ("score" in edge, edge.get("score"))
-
-    return _summarize_network(_iter_entries(), len(records))
+    return _summarize_network(
+        (edge.get("stringId_A"), edge.get("stringId_B"), edge.get("score"))
+        for edge in records
+    )
 
 
 def parse_ranked_tsv(input_file: str) -> Tuple[List[str], List[Tuple[int, str]]]:
@@ -598,17 +615,17 @@ def parse_ranked_tsv(input_file: str) -> Tuple[List[str], List[Tuple[int, str]]]
             malformed.append((line_num, "Fewer than 2 columns"))
             continue
         ident = row[0].strip()
-        score_str = row[1].strip()
         if not ident:
             malformed.append((line_num, "Empty identifier"))
             continue
+        raw_score = row[1]
         try:
-            score = float(score_str)
+            score = float(raw_score)
         except ValueError:
-            malformed.append((line_num, f"Non-numeric score '{score_str}'"))
+            malformed.append((line_num, f"Non-numeric score '{raw_score.strip()}'"))
             continue
         if not math.isfinite(score):
-            malformed.append((line_num, f"Non-finite score '{score_str}'"))
+            malformed.append((line_num, f"Non-finite score '{raw_score.strip()}'"))
             continue
         valid_rows.append(f"{ident}\t{score}")
     return valid_rows, malformed
@@ -616,7 +633,7 @@ def parse_ranked_tsv(input_file: str) -> Tuple[List[str], List[Tuple[int, str]]]
 
 def split_tsv(raw_text: str) -> Tuple[List[str], List[str]]:
     """Split a raw TSV payload into (header columns, data rows)."""
-    lines = [line for line in raw_text.splitlines() if line.strip()]
+    lines = [line for line in raw_text.splitlines() if line and not line.isspace()]
     if not lines:
         return [], []
     return lines[0].split("\t"), lines[1:]
@@ -641,6 +658,28 @@ def _emit_enrichment_summary(entries: Sequence[Tuple[str, str, str, str]]) -> No
         emit(f"{cat[:14]:<15} {term[:14]:<15} {fdr_text:<10} {desc[:45]}")
 
 
+def _summarize_enrichment_tsv_rows(
+    header_cols: Sequence[str], rows: Sequence[str]
+) -> List[Tuple[str, str, str, str]]:
+    """Build top-5 ``(category, term, fdr_text, description)`` rows from enrichment TSV lines."""
+    columns = _col_map(header_cols)
+    cat_idx = columns.get("category")
+    term_idx = columns.get("term")
+    desc_idx = columns.get("description")
+    fdr_idx = columns.get("fdr")
+    entries: List[Tuple[str, str, str, str]] = []
+    for row in rows[:5]:
+        cols = row.split("\t")
+        fdr_val = _parse_finite_fdr(_col_value(cols, fdr_idx)) if fdr_idx is not None else 1.0
+        entries.append((
+            _col_value(cols, cat_idx, "N/A"),
+            _col_value(cols, term_idx, "N/A"),
+            f"{fdr_val:.2e}",
+            _col_value(cols, desc_idx, "N/A"),
+        ))
+    return entries
+
+
 def cmd_species(args: argparse.Namespace) -> None:
     """Subcommand: species lookup."""
     query = (args.query or "").strip().lower()
@@ -655,7 +694,7 @@ def cmd_species(args: argparse.Namespace) -> None:
         if not organisms:
             emit(f"No built-in match found for query: '{args.query}'.")
             emit("Use NCBI Taxonomy browser (https://www.ncbi.nlm.nih.gov/taxonomy) for other species.")
-            sys.exit(EXIT_OK)
+            return
         heading, sci_w, common_w = f"Found {len(organisms)} matching model organism(s):", 35, 25
     else:
         organisms = MODEL_ORGANISMS
@@ -823,22 +862,7 @@ def cmd_enrichment(args: argparse.Namespace) -> None:
         _write_tsv(args.output, header_cols, kept)
 
         if args.summary:
-            columns = _col_map(header_cols)
-            cat_idx = columns.get("category")
-            term_idx = columns.get("term")
-            desc_idx = columns.get("description")
-            fdr_idx = columns.get("fdr")
-            entries = []
-            for row in kept[:5]:
-                cols = row.split("\t")
-                fdr_val = _parse_finite_fdr(_col_value(cols, fdr_idx)) if fdr_idx is not None else 1.0
-                entries.append((
-                    _col_value(cols, cat_idx, "N/A"),
-                    _col_value(cols, term_idx, "N/A"),
-                    f"{fdr_val:.2e}",
-                    _col_value(cols, desc_idx, "N/A"),
-                ))
-            _emit_enrichment_summary(entries)
+            _emit_enrichment_summary(_summarize_enrichment_tsv_rows(header_cols, kept))
 
         emit(f"Saved {len(kept)} enrichment terms to: {args.output}")
 
@@ -984,17 +1008,8 @@ def cmd_valuesranks_submit(args: argparse.Namespace) -> None:
     """
     api_key = require_api_key(args.api_key)
 
-    try:
+    with _input_file_guard(args.input_file, "Input file"):
         valid_rows, malformed = parse_ranked_tsv(args.input_file)
-    except (FileNotFoundError, IsADirectoryError):
-        LOGGER.error("Input file not found: %s", args.input_file)
-        sys.exit(EXIT_ERROR)
-    except OSError as exc:
-        if os.path.isdir(args.input_file):
-            LOGGER.error("Input file not found: %s", args.input_file)
-        else:
-            LOGGER.error("Could not read %s: %s", args.input_file, exc)
-        sys.exit(EXIT_ERROR)
 
     if malformed:
         LOGGER.warning("Encountered %d malformed row(s) in %s:", len(malformed), args.input_file)
@@ -1021,7 +1036,7 @@ def cmd_valuesranks_submit(args: argparse.Namespace) -> None:
         write_text(args.output, raw_text)
 
         record = first_record(json.loads(raw_text))
-        if str(record.get("status", "")).lower() == "error":
+        if str(record.get("status", "")).lower() == _JOB_STATUS_ERROR:
             LOGGER.error(
                 "STRING rejected the submission: %s",
                 record.get("message") or raw_text,
@@ -1077,6 +1092,67 @@ def _is_fatal_client_error(exc: Exception) -> bool:
     return isinstance(status_code, int) and 400 <= status_code < 500 and status_code != 429
 
 
+def _poll_valuesranks_status(client: HttpClient, query_path: str, args: argparse.Namespace) -> None:
+    """Poll Values/Ranks job status with exponential backoff until terminal state or timeout."""
+    deadline = time.monotonic() + args.timeout
+    sleep_interval = _POLL_INITIAL_INTERVAL
+    consecutive_errors = 0
+
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            LOGGER.error("Job %s exceeded timeout of %ss.", args.job_id, args.timeout)
+            sys.exit(EXIT_ERROR)
+
+        try:
+            raw_text, record, status_val = _fetch_valuesranks_status(
+                client, query_path, timeout=max(1.0, min(remaining, _POLL_REQUEST_CAP))
+            )
+            consecutive_errors = 0
+        except (HttpError, ValueError) as exc:
+            if _is_fatal_client_error(exc):
+                handle_api_error(exc)
+            consecutive_errors += 1
+            remaining = deadline - time.monotonic()
+            if consecutive_errors >= _POLL_MAX_CONSECUTIVE_ERRORS or remaining <= 0:
+                LOGGER.error(
+                    "Giving up after %d consecutive polling failure(s): %s", consecutive_errors, exc
+                )
+                handle_api_error(exc)
+            sleep_for = min(sleep_interval, remaining)
+            LOGGER.warning(
+                "Transient polling failure %d/%d (%s); retrying in %.1fs",
+                consecutive_errors,
+                _POLL_MAX_CONSECUTIVE_ERRORS,
+                exc,
+                sleep_for,
+            )
+            time.sleep(sleep_for)
+            sleep_interval = min(sleep_interval * _POLL_BACKOFF_FACTOR, _POLL_MAX_INTERVAL)
+            continue
+
+        if status_val == _JOB_STATUS_SUCCESS:
+            _handle_valuesranks_success(record, args.output, deadline - time.monotonic())
+            return
+
+        if status_val in _JOB_STATUS_ERRORS:
+            LOGGER.error(
+                "Job failed with status '%s': %s", status_val, record.get("message") or raw_text
+            )
+            with api_guard(output=args.output):
+                write_text(args.output, raw_text)
+            sys.exit(EXIT_ERROR)
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            LOGGER.error("Job status '%s' exceeded timeout of %ss.", status_val, args.timeout)
+            sys.exit(EXIT_ERROR)
+        sleep_for = min(sleep_interval, remaining)
+        LOGGER.debug("Job %s status=%s; polling again in %.1fs", args.job_id, status_val, sleep_for)
+        time.sleep(sleep_for)
+        sleep_interval = min(sleep_interval * _POLL_BACKOFF_FACTOR, _POLL_MAX_INTERVAL)
+
+
 def cmd_valuesranks_status(args: argparse.Namespace) -> None:
     """Subcommand: check (and optionally wait on) a Values/Ranks job.
 
@@ -1107,71 +1183,7 @@ def cmd_valuesranks_status(args: argparse.Namespace) -> None:
         emit(f"Job status: {status_val}. Saved status to: {args.output}")
         return
 
-    deadline = time.monotonic() + args.timeout
-    sleep_interval = _POLL_INITIAL_INTERVAL
-    consecutive_errors = 0
-
-    def _sleep_backoff(remaining: float, log_fn: Callable[..., None], msg: str, *msg_args: Any) -> None:
-        nonlocal sleep_interval
-        sleep_for = min(sleep_interval, remaining)
-        log_fn(msg, *msg_args, sleep_for)
-        time.sleep(sleep_for)
-        sleep_interval = min(sleep_interval * _POLL_BACKOFF_FACTOR, _POLL_MAX_INTERVAL)
-
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            LOGGER.error("Job %s exceeded timeout of %ss.", args.job_id, args.timeout)
-            sys.exit(EXIT_ERROR)
-
-        try:
-            raw_text, record, status_val = _fetch_valuesranks_status(
-                client, query_path, timeout=max(1.0, min(remaining, _POLL_REQUEST_CAP))
-            )
-            consecutive_errors = 0
-        except (HttpError, ValueError) as exc:
-            if _is_fatal_client_error(exc):
-                handle_api_error(exc)
-            consecutive_errors += 1
-            remaining = deadline - time.monotonic()
-            if consecutive_errors >= _POLL_MAX_CONSECUTIVE_ERRORS or remaining <= 0:
-                LOGGER.error(
-                    "Giving up after %d consecutive polling failure(s): %s", consecutive_errors, exc
-                )
-                handle_api_error(exc)
-            _sleep_backoff(
-                remaining,
-                LOGGER.warning,
-                "Transient polling failure %d/%d (%s); retrying in %.1fs",
-                consecutive_errors,
-                _POLL_MAX_CONSECUTIVE_ERRORS,
-                exc,
-            )
-            continue
-
-        if status_val == _JOB_STATUS_SUCCESS:
-            _handle_valuesranks_success(record, args.output, deadline - time.monotonic())
-            return
-
-        if status_val in _JOB_STATUS_ERRORS:
-            LOGGER.error(
-                "Job failed with status '%s': %s", status_val, record.get("message") or raw_text
-            )
-            with api_guard(output=args.output):
-                write_text(args.output, raw_text)
-            sys.exit(EXIT_ERROR)
-
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            LOGGER.error("Job status '%s' exceeded timeout of %ss.", status_val, args.timeout)
-            sys.exit(EXIT_ERROR)
-        _sleep_backoff(
-            remaining,
-            LOGGER.debug,
-            "Job %s status=%s; polling again in %.1fs",
-            args.job_id,
-            status_val,
-        )
+    _poll_valuesranks_status(client, query_path, args)
 
 
 def cmd_dashboard(args: argparse.Namespace) -> None:
@@ -1185,11 +1197,7 @@ def cmd_dashboard(args: argparse.Namespace) -> None:
         LOGGER.error("Could not import dashboard_builder: %s", exc)
         sys.exit(EXIT_ERROR)
 
-    supplied = {
-        key: value
-        for key, value in vars(args).items()
-        if key.endswith("_file") and value
-    }
+    supplied = {key: value for key in _DASHBOARD_INPUT_KEYS if (value := getattr(args, key, None))}
     if not supplied:
         LOGGER.error(
             "No input files supplied; at least one of --map_file/--network_file/"
@@ -1327,9 +1335,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_net.add_argument("--required_score", type=score_int, default=400, help="Confidence threshold (0-1000)")
     p_net.add_argument("--network_type", choices=_NETWORK_TYPES, default="functional", help="Network type")
     p_net.add_argument("--add_nodes", type=non_neg_int, default=0, help="Number of additional interactors to add")
-    p_net.add_argument("--format", "-f", choices=_TABULAR_FORMATS, default="tsv", help="Output format")
     p_net.add_argument("--summary", action="store_true", help="Print summary statistics to stdout")
-    add_output_arg(p_net)
+    add_tabular_output(p_net)
     p_net.set_defaults(func=cmd_network)
 
     p_part = subparsers.add_parser("partners", help="Retrieve interaction partners for seed proteins")
