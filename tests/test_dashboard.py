@@ -445,6 +445,17 @@ class TestOfflineDashboard(unittest.TestCase):
         with self.subTest(source="committed"):
             self._assert_icon_only_theme_selector(committed_html)
 
+    def test_dashboard_html_contains_no_raw_nul_bytes(self):
+        generated_html = self.build(map_file=self.map_file, network_file=self.net_file, ppi_file=self.ppi_file)
+        self.assertNotIn("\x00", generated_html)
+        self.assertIn(r"${row.description}\0${row.term}\0${row.inputGenes || ''}", generated_html)
+
+        committed_path = os.path.join(REPO_ROOT, "results", "dashboard.html")
+        with open(committed_path, "r", encoding="utf-8") as handle:
+            committed_html = handle.read()
+        self.assertNotIn("\x00", committed_html)
+        self.assertIn(r"${row.description}\0${row.term}\0${row.inputGenes || ''}", committed_html)
+
 
 @live_uniprot
 class TestLiveAnnotationResolution(unittest.TestCase):

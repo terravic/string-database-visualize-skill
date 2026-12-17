@@ -1845,7 +1845,7 @@ def build_dashboard_html(
       _negLog: negLog,
       _barWidth: clamp(negLog * 7, 8, 100),
       _fdrText: row.fdr < 0.0001 ? row.fdr.toExponential(2) : row.fdr.toFixed(4),
-      _searchText: `${{row.description}}\0${{row.term}}\0${{row.inputGenes || ''}}`.toLowerCase(),
+      _searchText: `${{row.description}}\\0${{row.term}}\\0${{row.inputGenes || ''}}`.toLowerCase(),
       _geneSet: new Set(parseGeneList(row.inputGenes)),
     }};
   }});
