@@ -795,11 +795,11 @@
 </div>
 
 <!-- Macromolecular Structure & Biological Inspector Modal -->
-<div class="modal-overlay" id="proteinModal">
+<div class="modal-overlay" id="proteinModal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
   <div class="modal-content">
     <div class="modal-header">
       <h3 id="modalTitle" style="font-size: 1.25rem;">Protein Macromolecular Details</h3>
-      <button class="close-btn" id="closeModal">&times;</button>
+      <button type="button" class="close-btn" id="closeModal" aria-label="Close modal">&times;</button>
     </div>
 
     <!-- Modal Tabs -->
@@ -1135,12 +1135,13 @@
       if (items[i].geneCount > maxGenes) maxGenes = items[i].geneCount;
     }
 
-    const padLeft = 180;
+    const padLeft = Math.min(180, Math.max(80, Math.floor(width * 0.4)));
     const padRight = 40;
     const padTop = 30;
     const padBottom = 50;
     const chartW = width - padLeft - padRight;
     const chartH = height - padTop - padBottom;
+    if (chartW <= 0 || chartH <= 0) return;
     const rowStep = chartH / items.length;
 
     bubbleCtx.strokeStyle = palette.grid;
@@ -1169,7 +1170,8 @@
       const radius = clamp((item.geneCount / maxGenes) * 16, 5, 16);
 
       bubbleCtx.fillStyle = palette.text;
-      const label = item.description.length > 24 ? item.description.substring(0, 24) + '...' : item.description;
+      const rawLabel = item.description || item.term;
+      const label = rawLabel.length > 24 ? rawLabel.substring(0, 24) + '...' : rawLabel;
       bubbleCtx.fillText(label, padLeft - 12, y + 4);
 
       bubbleCtx.beginPath();
@@ -1200,7 +1202,7 @@
     a.href = url;
     a.download = 'functional_enrichment.csv';
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
 
   // ------------------------------------------------------------------
@@ -1376,6 +1378,8 @@
   let startPan = { x: 0, y: 0 };
   let draggedNode = null;
   let dragCanvasRect = null;
+  let dragStartScreen = { x: 0, y: 0 };
+  let didDragGraph = false;
 
   function resizeGraphView() {
     graphCanvasSize = resizeCanvasToParent(canvas);
@@ -1633,6 +1637,8 @@
   canvas.addEventListener('mousedown', (e) => {
     dragCanvasRect = canvas.getBoundingClientRect();
     const pos = getMousePos(e, dragCanvasRect);
+    dragStartScreen = { x: e.clientX, y: e.clientY };
+    didDragGraph = false;
     draggedNode = findNodeAt(pos) || null;
     if (!draggedNode) {
       isPanning = true;
@@ -1642,6 +1648,11 @@
   });
 
   window.addEventListener('mousemove', (e) => {
+    if ((draggedNode || isPanning) && !didDragGraph) {
+      const moveDx = e.clientX - dragStartScreen.x;
+      const moveDy = e.clientY - dragStartScreen.y;
+      if (moveDx * moveDx + moveDy * moveDy > 16) didDragGraph = true;
+    }
     if (draggedNode) {
       const pos = getMousePos(e, dragCanvasRect || canvas.getBoundingClientRect());
       draggedNode.x = pos.x;
@@ -1671,6 +1682,10 @@
   }, { passive: false });
 
   canvas.addEventListener('click', (e) => {
+    if (didDragGraph) {
+      didDragGraph = false;
+      return;
+    }
     const clicked = findNodeAt(getMousePos(e));
     if (clicked) {
       selectProtein(clicked.id);
@@ -1719,6 +1734,7 @@
   let isMolDragging = false;
   let lastMouseMol = { x: 0, y: 0 };
   let highlightedDomainRange = null; // [start, end]
+  let pinnedDomainRange = null; // [start, end]
   let activeModalTab = 'tab3D';
   let molAnimFrame = null;
   let molLoadTimer = null;
@@ -1767,7 +1783,7 @@
     molCanvasSize = resizeCanvasToParent(mol3dCanvas);
   }
 
-  function getResidueColor(res, colorScheme, isHighlighted) {
+  function getResidueColor(res, idx, colorScheme, isHighlighted) {
     if (isHighlighted) return '#f59e0b';
     const [, , , plddt, resName, resNum] = res;
 
@@ -1778,7 +1794,8 @@
       return '#FF7D45';
     }
     if (colorScheme === 'spectrum') {
-      const hue = Math.round((1 - resNum / (activeResidues.length || 1)) * 240);
+      const frac = activeResidues.length > 1 ? idx / (activeResidues.length - 1) : 0;
+      const hue = Math.round((1 - frac) * 240);
       return `hsl(${hue}, 85%, 55%)`;
     }
     if (colorScheme === 'ss') {
@@ -1806,7 +1823,7 @@
         highlightedDomainRange && resNum >= highlightedDomainRange[0] && resNum <= highlightedDomainRange[1]
       );
       residueDomainFlags[i] = isHigh;
-      residueColors[i] = getResidueColor(res, scheme, isHigh);
+      residueColors[i] = getResidueColor(res, i, scheme, isHigh);
     }
   }
 
@@ -2003,6 +2020,7 @@
     rotY = 0.5;
     molZoom = 1.0;
     highlightedDomainRange = null;
+    pinnedDomainRange = null;
     domainTrackBox.querySelectorAll('.domain-segment').forEach(s => s.classList.remove('active-highlight'));
     rebuildResidueColors();
     requestMolFrame();
@@ -2050,6 +2068,7 @@
   function loadProtein3D(protein) {
     currentProtein = protein;
     highlightedDomainRange = null;
+    pinnedDomainRange = null;
     lastProjected = [];
     lastHoveredResidue = null;
     molTooltip.style.display = 'none';
@@ -2135,27 +2154,33 @@
     if (!hasDomains) return;
 
     const parseRange = (seg) => [Number.parseInt(seg.dataset.start, 10), Number.parseInt(seg.dataset.end, 10)];
+    const sameRange = (a, b) => Boolean(a && b && a[0] === b[0] && a[1] === b[1]);
     const segments = Array.from(domainTrackBox.querySelectorAll('.domain-segment'));
+    const syncSegmentHighlights = () => {
+      segments.forEach(s => {
+        s.classList.toggle('active-highlight', sameRange(parseRange(s), highlightedDomainRange));
+      });
+    };
     segments.forEach(seg => {
       seg.addEventListener('mouseenter', () => {
         highlightedDomainRange = parseRange(seg);
-        seg.classList.add('active-highlight');
+        syncSegmentHighlights();
         rebuildResidueColors();
         requestMolFrame();
       });
 
       seg.addEventListener('mouseleave', () => {
-        highlightedDomainRange = null;
-        seg.classList.remove('active-highlight');
+        highlightedDomainRange = pinnedDomainRange;
+        syncSegmentHighlights();
         rebuildResidueColors();
         requestMolFrame();
       });
 
       seg.addEventListener('click', () => {
         const range = parseRange(seg);
-        highlightedDomainRange = (highlightedDomainRange && highlightedDomainRange[0] === range[0]) ? null : range;
-        segments.forEach(s => s.classList.remove('active-highlight'));
-        if (highlightedDomainRange) seg.classList.add('active-highlight');
+        pinnedDomainRange = sameRange(pinnedDomainRange, range) ? null : range;
+        highlightedDomainRange = pinnedDomainRange;
+        syncSegmentHighlights();
         rebuildResidueColors();
         requestMolFrame();
       });
@@ -2225,7 +2250,8 @@
   }
 
   function showProteinModal(protein) {
-    modalTitle.textContent = `${protein.preferredName} (${protein.taxonName || 'Taxon ' + protein.ncbiTaxonId})`;
+    const taxonLabel = protein.taxonName || (protein.ncbiTaxonId ? `Taxon ${protein.ncbiTaxonId}` : '');
+    modalTitle.textContent = taxonLabel ? `${protein.preferredName} (${taxonLabel})` : protein.preferredName;
     modal.classList.add('active');
 
     if (molLoadTimer !== null) clearTimeout(molLoadTimer);
@@ -2250,6 +2276,9 @@
   closeModal.addEventListener('click', hideProteinModal);
   modal.addEventListener('click', (e) => {
     if (e.target === modal) hideProteinModal();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && modal.classList.contains('active')) hideProteinModal();
   });
 
   applyTheme(readSavedTheme(), { persist: false });

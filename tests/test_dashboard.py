@@ -15,6 +15,8 @@ import urllib.error
 import urllib.request
 
 from dashboard_builder import (
+    _HTTPS_OPENER,
+    _HttpsOnlyProxyHandler,
     _SafeRedirectHandler,
     _http_get,
     build_dashboard_html,
@@ -110,6 +112,16 @@ class TestPdbParsing(unittest.TestCase):
         ])
         residues = parse_pdb_ca_atoms(pdb)
         self.assertEqual([(r[4], r[5]) for r in residues], [("MET", 1), ("GLY", 2)])
+
+    def test_handles_blank_and_short_bfactor_columns(self):
+        pdb = "\n".join([
+            "ATOM      1  CA  MET A   1      10.000  10.000  10.000  1.00                  C",
+            "ATOM      2  CA  GLY A   2      12.000  10.000  10.000  1.00 85.5",
+        ])
+        residues = parse_pdb_ca_atoms(pdb)
+        self.assertEqual(len(residues), 2)
+        self.assertEqual(residues[0][3], 0.0)
+        self.assertEqual(residues[1][3], 85.5)
 
 
 class TestOfflineDashboard(unittest.TestCase):
@@ -314,6 +326,32 @@ class TestOfflineDashboard(unittest.TestCase):
         self.assertEqual(header, ["preferredName", "annotation"])
         self.assertEqual([r["preferredName"] for r in rows], ["GENE_A", "GENE_B", "GENE_C"])
 
+    def test_parse_tsv_skips_whitespace_lines_and_indented_comments(self):
+        path = self._write_text(
+            "noisy.tsv",
+            "   \n"
+            "\t\t\n"
+            "  # leading indented comment\n"
+            "preferredName\tstringId\n"
+            "GENE_A\t9606.ENSPTEST1\n"
+            "   \n"
+            "\t\n"
+            "GENE_B\t9606.ENSPTEST2\n",
+        )
+        header, rows = parse_tsv(path)
+        self.assertEqual(header, ["preferredName", "stringId"])
+        self.assertEqual([r["preferredName"] for r in rows], ["GENE_A", "GENE_B"])
+
+    def test_map_file_with_only_string_id_uses_string_id_as_preferred_name(self):
+        minimal_map = self._write_text(
+            "minimal_map.tsv",
+            "stringId\tannotation\n"
+            "9606.ENSPTEST1\tminimal protein\n",
+        )
+        app = extract_app_data(self.build(map_file=minimal_map))
+        self.assertEqual(app["proteins"][0]["preferredName"], "9606.ENSPTEST1")
+        self.assertEqual(app["proteins"][0]["queryItem"], "9606.ENSPTEST1")
+
     def test_non_numeric_and_non_finite_edge_subscores_do_not_crash(self):
         bad_net = self._write_text(
             "bad_scores.tsv",
@@ -357,13 +395,17 @@ class TestOfflineDashboard(unittest.TestCase):
 
     def test_http_get_blocks_file_ssrf_redirects_and_bad_timeouts(self):
         secret_file = self._write_text("secret.txt", "TOP_SECRET_LOCAL_DATA")
-        # file://, plaintext http://, unapproved hosts, and embedded credentials must return None
+        # file://, plaintext http://, unapproved hosts, embedded credentials, and bad ports must return None
         for url in (
             f"file://{secret_file}",
             "http://rest.uniprot.org/uniprotkb/P04637",
             "https://169.254.169.254/latest/meta-data/",
             "https://evil.example/model.pdb",
             "https://user:pass@rest.uniprot.org/uniprotkb/P04637",
+            "https://@rest.uniprot.org/uniprotkb/P04637",
+            "https://:@rest.uniprot.org/uniprotkb/P04637",
+            "https://rest.uniprot.org:abc/uniprotkb/P04637",
+            "https://rest.uniprot.org:99999/uniprotkb/P04637",
         ):
             with self.subTest(url=url):
                 self.assertIsNone(_http_get(url, timeout=1.0))
@@ -387,6 +429,36 @@ class TestOfflineDashboard(unittest.TestCase):
                     _http_get("https://rest.uniprot.org/uniprotkb/P04637", timeout=bad_timeout)
                 with self.assertRaises(ValueError):
                     build_dashboard_html(map_file=self.map_file, fetch_structures=False, structure_timeout=bad_timeout)
+
+    def test_https_opener_supports_https_proxy_without_registering_other_schemes(self):
+        # Strictly HTTPS-only opener (no http/file/ftp handlers).
+        self.assertEqual(sorted(_HTTPS_OPENER.handle_open.keys()), ["https"])
+
+        proxy_vars = (
+            "HTTP_PROXY", "http_proxy",
+            "HTTPS_PROXY", "https_proxy",
+            "ALL_PROXY", "all_proxy",
+            "NO_PROXY", "no_proxy",
+        )
+        saved = {var: os.environ.pop(var, None) for var in proxy_vars}
+        for var, prev in saved.items():
+            if prev is not None:
+                self.addCleanup(os.environ.__setitem__, var, prev)
+            else:
+                self.addCleanup(os.environ.pop, var, None)
+
+        handler = _HttpsOnlyProxyHandler()
+        os.environ["HTTPS_PROXY"] = "http://proxy.example:8080"
+        req = urllib.request.Request("https://rest.uniprot.org/uniprotkb/P04637")
+        self.assertIsNone(handler.https_open(req))
+        self.assertEqual(req.host, "proxy.example:8080")
+        self.assertEqual(req._tunnel_host, "rest.uniprot.org")
+
+        os.environ["NO_PROXY"] = "rest.uniprot.org"
+        req_bypass = urllib.request.Request("https://rest.uniprot.org/uniprotkb/P04637")
+        self.assertIsNone(handler.https_open(req_bypass))
+        self.assertEqual(req_bypass.host, "rest.uniprot.org")
+        self.assertIsNone(req_bypass._tunnel_host)
 
     def _assert_icon_only_theme_selector(self, html_doc: str) -> None:
         parser = _ThemeSelectorParser()
@@ -455,6 +527,23 @@ class TestOfflineDashboard(unittest.TestCase):
             committed_html = handle.read()
         self.assertNotIn("\x00", committed_html)
         self.assertIn(r"${row.description}\0${row.term}\0${row.inputGenes || ''}", committed_html)
+
+    def test_modal_accessibility_drag_guard_domain_pinning_and_committed_structures(self):
+        generated_html = self.build(map_file=self.map_file, network_file=self.net_file, ppi_file=self.ppi_file)
+        committed_path = os.path.join(REPO_ROOT, "results", "dashboard.html")
+        with open(committed_path, "r", encoding="utf-8") as handle:
+            committed_html = handle.read()
+
+        for label, doc in (("generated", generated_html), ("committed", committed_html)):
+            with self.subTest(source=label):
+                self.assertIn('role="dialog" aria-modal="true" aria-labelledby="modalTitle"', doc)
+                self.assertIn('aria-label="Close modal"', doc)
+                self.assertIn("e.key === 'Escape'", doc)
+                self.assertIn("didDragGraph", doc)
+                self.assertIn("pinnedDomainRange", doc)
+
+        committed_app = extract_app_data(committed_html)
+        self.assertEqual(len(committed_app["structures"]), 15)
 
 
 @live_uniprot

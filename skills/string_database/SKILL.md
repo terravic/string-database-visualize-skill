@@ -329,8 +329,8 @@ Use this workflow to generate a standalone interactive HTML dashboard when prese
 
    Add `--no-fetch-structures` for a deterministic, fully offline build (no UniProt/AlphaFold/RCSB traffic), and `--structure-timeout <seconds>` to bound slow lookups.
 
-3. **Emit as User-Facing Artifact**:
-   When working in an agent conversation, emit the HTML file as a user-facing artifact named `dashboard.html` with `ArtifactMetadata: { UserFacing: true, Summary: "Interactive Evaluation Dashboard", RequestFeedback: false }`. This renders immediately in the preview pane.
+3. **Present as Preview Artifact**:
+   When working in an agent harness that supports HTML preview panes, present the generated `dashboard.html` file as a user-facing preview artifact so the interactive network and 3D viewer render immediately.
 
 ---
 

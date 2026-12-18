@@ -4,21 +4,27 @@ These tests exercise the real parser and resolver imported from the skill; no
 network access and no fixtures on disk are required.
 """
 
+import http.client
 import io
 import os
 import sys
 import tempfile
 import tomllib
 import unittest
+import zlib
 
 from harness import REPO_ROOT, run_cli
 from string_cli import (
     _handle_valuesranks_success,
+    _require_json_record_list,
+    api_guard,
     build_parser,
     emit,
     fetch_absolute_text,
     require_api_key,
     resolve_identifiers,
+    summarize_network_records,
+    summarize_network_rows,
 )
 
 
@@ -146,11 +152,25 @@ class TestCLIParsing(unittest.TestCase):
             ["valuesranks-key", "--output", ""],
             ["map", "-i", "TP53", "-s", "9606", "-o", "   "],
             ["map", "-i", "TP53", "-s", "0", "-o", "out.tsv"],
+            ["dashboard", "--map_file", "", "--network_file", "net.tsv", "-o", "d.html"],
+            ["dashboard", "--network_file", "   ", "-o", "d.html"],
+            ["valuesranks-submit", "--input_file", "", "-s", "9606", "-o", "job.json"],
+            ["valuesranks-status", "--job_id", "   ", "-o", "out.tsv"],
+            ["functional-terms", "--term_text", "  ", "-o", "terms.tsv"],
+            ["homology", "-i", "TP53", "-s", "9606", "--species_b", "not_a_taxon", "-o", "h.tsv"],
+            ["homology-best", "-i", "TP53", "-s", "9606", "--species_b", "10090,0", "-o", "h.tsv"],
+            ["homology-best", "-i", "TP53", "-s", "9606", "--species_b", "10090,", "-o", "h.tsv"],
         ]
         for argv in bad_invocations:
             with self.subTest(argv=argv), self.assertRaises(SystemExit) as ctx:
                 self.parser.parse_args(argv)
             self.assertEqual(ctx.exception.code, 2)
+
+    def test_homology_species_b_accepts_single_and_comma_separated_taxon_ids(self):
+        single = self.parser.parse_args(["homology-best", "-i", "TP53", "-s", "9606", "--species_b", "10090", "-o", "h.tsv"])
+        self.assertEqual(single.species_b, "10090")
+        multi = self.parser.parse_args(["homology", "-i", "TP53", "-s", "9606", "--species_b", "10090, 10116", "-o", "h.tsv"])
+        self.assertEqual(multi.species_b, "10090,10116")
 
     def test_require_api_key_rejects_whitespace(self):
         for bad in (None, "", "   ", "\t\n"):
@@ -359,6 +379,10 @@ class TestCLIErrorPaths(unittest.TestCase):
             "https://evil.example/api/tsv/version",
             "https://string-db.org.evil.example/api/tsv/version",
             "https://user:pass@string-db.org/api/tsv/version",
+            "https://@string-db.org/api/tsv/version",
+            "https://:@string-db.org/api/tsv/version",
+            "https://string-db.org:abc/api/tsv/version",
+            "https://string-db.org:99999/api/tsv/version",
         ]
         for url in bad_urls:
             with self.subTest(url=url), self.assertRaises(ValueError):
@@ -366,6 +390,68 @@ class TestCLIErrorPaths(unittest.TestCase):
         for bad_timeout in (0, -1.0, float("nan"), float("inf")):
             with self.subTest(timeout=bad_timeout), self.assertRaises(ValueError):
                 fetch_absolute_text("https://string-db.org/api/tsv/version", timeout=bad_timeout)
+
+    def test_invalid_utf8_and_oversized_csv_field_input_files_exit_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_utf8 = os.path.join(tmp, "latin1.txt")
+            with open(bad_utf8, "wb") as handle:
+                handle.write(b"\xff\xfeTP53\n")
+            oversized_tsv = os.path.join(tmp, "oversized.tsv")
+            with open(oversized_tsv, "w", encoding="utf-8") as handle:
+                handle.write("preferredName\tannotation\nTP53\t" + ("A" * 140_000) + "\n")
+
+            for bad_path in (bad_utf8, oversized_tsv):
+                with self.subTest(cmd="map", path=bad_path):
+                    proc = run_cli("map", "-i", f"@{bad_path}", "-s", "9606", "-o", os.path.join(tmp, "m.tsv"))
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertNotIn("Traceback", proc.stderr)
+                with self.subTest(cmd="valuesranks-submit", path=bad_path):
+                    proc = run_cli(
+                        "valuesranks-submit", "--input_file", bad_path, "-s", "9606",
+                        "--api_key", "validation-only", "-o", os.path.join(tmp, "vr.json"),
+                    )
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertNotIn("Traceback", proc.stderr)
+                with self.subTest(cmd="dashboard", path=bad_path):
+                    out = os.path.join(tmp, "dash.html")
+                    proc = run_cli("dashboard", "--map_file", bad_path, "--no-fetch-structures", "-o", out)
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertNotIn("Traceback", proc.stderr)
+                    self.assertFalse(os.path.exists(out))
+
+    def test_json_record_list_and_network_summary_validation(self):
+        for bad_payload in (None, 123, {"error": "bad"}, ["not-a-dict"]):
+            with self.subTest(payload=bad_payload), self.assertRaises(ValueError):
+                _require_json_record_list(bad_payload, "json/test")
+        with self.assertRaises(ValueError):
+            summarize_network_records(["not-a-dict"])
+
+        stats_json = summarize_network_records([
+            {"stringId_A": "A", "stringId_B": "B", "score": 0.8},
+            {"stringId_A": "B", "stringId_B": "C", "score": float("nan")},
+            {"stringId_A": "C", "stringId_B": "D", "score": float("inf")},
+            {"stringId_A": "D", "stringId_B": "E", "score": True},
+        ])
+        self.assertEqual(stats_json["nodes"], 5)
+        self.assertEqual(stats_json["edges"], 4)
+        self.assertAlmostEqual(stats_json["average_score"], 0.8)
+
+        stats_tsv = summarize_network_rows(
+            ["stringId_A", "stringId_B", "score"],
+            ["A\tB\t0.6", "B\tC\tNaN", "C\tD\tinf"],
+        )
+        self.assertAlmostEqual(stats_tsv["average_score"], 0.6)
+
+    def test_api_guard_handles_stream_truncation_and_corrupt_gzip(self):
+        for exc in (
+            http.client.IncompleteRead(b"partial"),
+            EOFError("truncated gzip"),
+            zlib.error("corrupt stream"),
+        ):
+            with self.subTest(exc=type(exc).__name__), self.assertRaises(SystemExit) as ctx:
+                with api_guard():
+                    raise exc
+            self.assertEqual(ctx.exception.code, 1)
 
     def test_pyproject_setuptools_packaging_config(self):
         pyproject_path = os.path.join(REPO_ROOT, "pyproject.toml")

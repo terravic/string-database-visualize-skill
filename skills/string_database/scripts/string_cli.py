@@ -22,6 +22,7 @@ import argparse
 import contextlib
 import csv
 import heapq
+import http.client
 import json
 import logging
 import math
@@ -29,6 +30,7 @@ import operator
 import os
 import sys
 import time
+import zlib
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, TypeVar
 from urllib.parse import urlencode, urlsplit
@@ -150,7 +152,7 @@ def ensure_license_check() -> None:
     """Verify license tracking file exists, creating it if missing."""
     fallback_path = os.path.join(os.path.dirname(__file__), "..", "..", "..", ".licenses", "string_database_LICENSE.txt")
     target_path = os.path.join(os.getcwd(), ".licenses", "string_database_LICENSE.txt")
-    if os.path.isfile(fallback_path):
+    if os.path.isfile(fallback_path) or os.path.isfile(target_path):
         return
 
     try:
@@ -232,6 +234,9 @@ def _input_file_guard(filepath: str, label: str) -> Iterator[None]:
             LOGGER.error("%s not found: %s", label, filepath)
         else:
             LOGGER.error("Could not read %s %s: %s", label.lower(), filepath, exc)
+        sys.exit(EXIT_ERROR)
+    except (UnicodeDecodeError, csv.Error) as exc:
+        LOGGER.error("Could not parse %s %s: %s", label.lower(), filepath, exc)
         sys.exit(EXIT_ERROR)
 
 
@@ -412,7 +417,7 @@ def api_guard(
     """
     try:
         yield
-    except HttpError as exc:
+    except (HttpError, http.client.HTTPException, EOFError, zlib.error) as exc:
         handle_api_error(exc, identifiers=identifiers, species=species)
     except ValueError as exc:
         LOGGER.error(
@@ -524,6 +529,13 @@ def filter_enrichment_rows(
     return _rank_enrichment(_iter_scored(), limit)
 
 
+def _require_json_record_list(payload: Any, endpoint: str) -> List[Dict[str, Any]]:
+    """Validate that a parsed JSON payload is a list of JSON objects."""
+    if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
+        raise ValueError(f"Expected JSON list of objects from {endpoint}")
+    return payload
+
+
 def filter_enrichment_records(
     records: Sequence[Dict[str, Any]],
     category: Optional[str] = None,
@@ -536,7 +548,11 @@ def filter_enrichment_records(
 
     def _iter_scored() -> Iterator[Tuple[float, Dict[str, Any]]]:
         for record in records:
-            if target and str(record.get("category", "")).strip().lower() != target:
+            if not isinstance(record, dict):
+                raise ValueError(f"Expected enrichment record object, got {type(record).__name__}")
+            raw_cat = record.get("category")
+            cat_text = "" if raw_cat is None else str(raw_cat)
+            if target and cat_text.strip().lower() != target:
                 continue
             value = _parse_finite_fdr(record.get("fdr", 1.0))
             if fdr is not None and value > fdr:
@@ -558,13 +574,16 @@ def _summarize_network(entries: Iterable[Tuple[Any, Any, Any]]) -> Dict[str, Any
             nodes.add(id_a)
         if id_b is not None:
             nodes.add(id_b)
-        if raw_score is None:
+        if raw_score is None or isinstance(raw_score, bool):
             continue
         try:
-            score_sum += float(raw_score)
-            score_count += 1
+            score_val = float(raw_score)
         except (TypeError, ValueError):
             continue
+        if not math.isfinite(score_val):
+            continue
+        score_sum += score_val
+        score_count += 1
     return {
         "nodes": len(nodes),
         "edges": edge_count,
@@ -595,10 +614,13 @@ def summarize_network_rows(header: Sequence[str], rows: Sequence[str]) -> Dict[s
 
 def summarize_network_records(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """JSON counterpart of :func:`summarize_network_rows`."""
-    return _summarize_network(
-        (edge.get("stringId_A"), edge.get("stringId_B"), edge.get("score"))
-        for edge in records
-    )
+    def _iter_entries() -> Iterator[Tuple[Any, Any, Any]]:
+        for edge in records:
+            if not isinstance(edge, dict):
+                raise ValueError(f"Expected network edge object, got {type(edge).__name__}")
+            yield edge.get("stringId_A"), edge.get("stringId_B"), edge.get("score")
+
+    return _summarize_network(_iter_entries())
 
 
 def parse_ranked_tsv(input_file: str) -> Tuple[List[str], List[Tuple[int, str]]]:
@@ -718,8 +740,8 @@ def cmd_map(args: argparse.Namespace) -> None:
         raw_text = _post_text(get_http_client(), endpoint, params)
 
         if args.format == "json":
-            records = json.loads(raw_text)
-            if args.limit_to_best and isinstance(records, list):
+            records = _require_json_record_list(json.loads(raw_text), endpoint)
+            if args.limit_to_best:
                 records = _dedupe_first(records, _json_query_key)
             _write_json(args.output, records)
             emit(f"Mapped {len(records)} identifiers to JSON: {args.output}")
@@ -758,15 +780,18 @@ def cmd_network(args: argparse.Namespace) -> None:
 
     with api_guard(identifiers=ids, species=args.species, output=args.output):
         raw_text = _post_text(get_http_client(), endpoint, params)
+        stats: Optional[Dict[str, Any]] = None
+        if args.format == "json":
+            edges = _require_json_record_list(json.loads(raw_text), endpoint)
+            if args.summary:
+                stats = summarize_network_records(edges)
+        elif args.summary:
+            header_cols, rows = split_tsv(raw_text)
+            stats = summarize_network_rows(header_cols, rows)
+
         write_text(args.output, raw_text)
 
-        if args.summary:
-            if args.format == "json":
-                edges = json.loads(raw_text)
-                stats = summarize_network_records(edges if isinstance(edges, list) else [])
-            else:
-                header_cols, rows = split_tsv(raw_text)
-                stats = summarize_network_rows(header_cols, rows)
+        if stats is not None:
             emit(
                 f"Network summary: {stats['nodes']} nodes, {stats['edges']} interactions, "
                 f"average score: {stats['average_score']:.3f}"
@@ -798,13 +823,12 @@ def cmd_ppi_enrichment(args: argparse.Namespace) -> None:
 
     with api_guard(identifiers=ids, species=args.species, output=args.output):
         raw_text = _post_text(get_http_client(), endpoint, params)
-        write_text(args.output, raw_text)
-
         if args.format == "json":
             record = first_record(json.loads(raw_text))
         else:
             header_cols, rows = split_tsv(raw_text)
             record = dict(zip(header_cols, rows[0].split("\t"), strict=False)) if rows else {}
+        write_text(args.output, raw_text)
 
         if not record:
             LOGGER.warning("STRING returned no PPI enrichment statistics for this query.")
@@ -828,9 +852,9 @@ def cmd_enrichment(args: argparse.Namespace) -> None:
         raw_text = _post_text(get_http_client(), endpoint, params)
 
         if args.format == "json":
-            payload = json.loads(raw_text)
+            payload = _require_json_record_list(json.loads(raw_text), endpoint)
             records = filter_enrichment_records(
-                payload if isinstance(payload, list) else [],
+                payload,
                 category=args.category,
                 fdr=args.fdr,
                 limit=args.limit,
@@ -839,10 +863,10 @@ def cmd_enrichment(args: argparse.Namespace) -> None:
             if args.summary:
                 _emit_enrichment_summary([
                     (
-                        str(record.get("category", "")),
-                        str(record.get("term", "")),
+                        str(record["category"]) if record.get("category") is not None else "N/A",
+                        str(record["term"]) if record.get("term") is not None else "N/A",
                         f"{_parse_finite_fdr(record.get('fdr', 1.0)):.2e}",
-                        str(record.get("description", "")),
+                        str(record["description"]) if record.get("description") is not None else "N/A",
                     )
                     for record in records[:5]
                 ])
@@ -945,15 +969,24 @@ def fetch_absolute_text(url: str, *, timeout: float = 60.0) -> str:
         raise ValueError(f"Invalid positive finite timeout required, got {timeout!r}")
     parsed = urlsplit(url)
     host = (parsed.hostname or "").rstrip(".").lower()
-    if parsed.scheme != "https" or not host or parsed.username or parsed.password:
+    if (
+        parsed.scheme != "https"
+        or not host
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+    ):
         raise ValueError(f"Refusing to fetch non-HTTPS or malformed URL: {url}")
+    # Accessing parsed.port validates port syntax and range (0-65535), raising ValueError if invalid.
+    _ = parsed.port
     if host != "string-db.org" and not host.endswith(".string-db.org"):
         raise ValueError(f"Refusing to fetch URL outside string-db.org: {url}")
-    client = get_http_client(base_url=f"{parsed.scheme}://{parsed.netloc}/", max_retries=2, timeout=float(timeout))
-    path = parsed.path.lstrip("/")
+    base_url = f"{parsed.scheme}://{parsed.netloc}/"
+    client = get_http_client(base_url=base_url, max_retries=2, timeout=float(timeout))
+    full_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path or '/'}"
     if parsed.query:
-        path = f"{path}?{parsed.query}"
-    return client.fetch_text(path, method="GET")
+        full_url = f"{full_url}?{parsed.query}"
+    return client.fetch_text(full_url, method="GET")
 
 
 def first_record(data: Any) -> Dict[str, Any]:
@@ -1109,7 +1142,7 @@ def _poll_valuesranks_status(client: HttpClient, query_path: str, args: argparse
                 client, query_path, timeout=max(1.0, min(remaining, _POLL_REQUEST_CAP))
             )
             consecutive_errors = 0
-        except (HttpError, ValueError) as exc:
+        except (HttpError, http.client.HTTPException, EOFError, zlib.error, ValueError) as exc:
             if _is_fatal_client_error(exc):
                 handle_api_error(exc)
             consecutive_errors += 1
@@ -1131,11 +1164,12 @@ def _poll_valuesranks_status(client: HttpClient, query_path: str, args: argparse
             sleep_interval = min(sleep_interval * _POLL_BACKOFF_FACTOR, _POLL_MAX_INTERVAL)
             continue
 
-        if status_val == _JOB_STATUS_SUCCESS:
+        status_norm = str(status_val or "").strip().lower()
+        if status_norm == _JOB_STATUS_SUCCESS:
             _handle_valuesranks_success(record, args.output, deadline - time.monotonic())
             return
 
-        if status_val in _JOB_STATUS_ERRORS:
+        if status_norm in _JOB_STATUS_ERRORS:
             LOGGER.error(
                 "Job failed with status '%s': %s", status_val, record.get("message") or raw_text
             )
@@ -1197,7 +1231,7 @@ def cmd_dashboard(args: argparse.Namespace) -> None:
         LOGGER.error("Could not import dashboard_builder: %s", exc)
         sys.exit(EXIT_ERROR)
 
-    supplied = {key: value for key in _DASHBOARD_INPUT_KEYS if (value := getattr(args, key, None))}
+    supplied = {key: value for key in _DASHBOARD_INPUT_KEYS if (value := getattr(args, key, None)) is not None}
     if not supplied:
         LOGGER.error(
             "No input files supplied; at least one of --map_file/--network_file/"
@@ -1218,7 +1252,7 @@ def cmd_dashboard(args: argparse.Namespace) -> None:
             **supplied,
         )
         write_text(args.output, html_content)
-    except (OSError, ValueError, UnicodeDecodeError) as exc:
+    except (OSError, ValueError, UnicodeDecodeError, csv.Error) as exc:
         LOGGER.error("Failed to generate dashboard %s: %s", args.output, exc)
         sys.exit(EXIT_ERROR)
 
@@ -1277,6 +1311,25 @@ def _non_empty_str(raw: str) -> str:
     if not raw.strip():
         raise argparse.ArgumentTypeError("value must be a non-empty string")
     return raw
+
+
+def _taxon_id_list(raw: str) -> str:
+    """Validate one or more comma-separated positive NCBI Taxon IDs."""
+    parts = [part.strip() for part in raw.split(",")]
+    if not parts or any(not part for part in parts):
+        raise argparse.ArgumentTypeError(f"species_b must be positive integer taxon ID(s), got {raw!r}")
+    normalized: List[str] = []
+    for part in parts:
+        try:
+            val = int(part)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(
+                f"species_b must be positive integer taxon ID(s), got {raw!r}"
+            ) from exc
+        if val < 1:
+            raise argparse.ArgumentTypeError(f"species_b taxon IDs must be >= 1, got {val}")
+        normalized.append(str(val))
+    return ",".join(normalized)
 
 
 def _log_level_arg(raw: str) -> str:
@@ -1363,7 +1416,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_enr.set_defaults(func=cmd_enrichment)
 
     p_ft = subparsers.add_parser("functional-terms", help="Search functional terms by description or ID")
-    p_ft.add_argument("--term_text", required=True, help="Search text (e.g. 'Melanoma' or 'GO:0008543')")
+    p_ft.add_argument("--term_text", type=_non_empty_str, required=True, help="Search text (e.g. 'Melanoma' or 'GO:0008543')")
     p_ft.add_argument("--species", "-s", type=pos_int, default=9606, help="NCBI Taxon ID (default: 9606)")
     p_ft.add_argument("--limit", type=pos_int, default=100, help="Maximum terms to return")
     add_tabular_output(p_ft)
@@ -1381,7 +1434,7 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         p_hom = subparsers.add_parser(cmd_name, help=cmd_help)
         add_query_args(p_hom, species_help="Primary NCBI Taxon ID")
-        p_hom.add_argument("--species_b", type=str, help="Target species Taxon ID (or comma-separated IDs)")
+        p_hom.add_argument("--species_b", type=_taxon_id_list, help="Target species Taxon ID (or comma-separated IDs)")
         add_tabular_output(p_hom)
         p_hom.set_defaults(func=handler)
 
@@ -1399,7 +1452,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vr_k.set_defaults(func=cmd_valuesranks_key)
 
     p_vr_s = subparsers.add_parser("valuesranks-submit", help="Submit ranked expression dataset for GSEA-style enrichment")
-    p_vr_s.add_argument("--input_file", required=True, help="Path to TSV file with columns: identifier, numeric_score")
+    p_vr_s.add_argument("--input_file", type=_non_empty_str, required=True, help="Path to TSV file with columns: identifier, numeric_score")
     p_vr_s.add_argument("--species", "-s", type=pos_int, required=True, help="NCBI Taxon ID")
     add_api_key_arg(p_vr_s, "API key from valuesranks-key (default: STRING_API_KEY environment variable)")
     p_vr_s.add_argument("--ge_fdr", type=fdr_float, default=0.05, help="Genome-wide FDR threshold (default: 0.05)")
@@ -1417,7 +1470,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vr_s.set_defaults(func=cmd_valuesranks_submit)
 
     p_vr_st = subparsers.add_parser("valuesranks-status", help="Check status or wait for valuesranks analysis completion")
-    p_vr_st.add_argument("--job_id", required=True, help="Job ID returned from valuesranks-submit")
+    p_vr_st.add_argument("--job_id", type=_non_empty_str, required=True, help="Job ID returned from valuesranks-submit")
     add_api_key_arg(p_vr_st, "API key used during job submission (default: STRING_API_KEY environment variable)")
     p_vr_st.add_argument("--wait", action="store_true", help="Poll until job finishes and download final TSV results")
     p_vr_st.add_argument("--timeout", type=pos_int, default=300, help="Maximum seconds to wait (default: 300)")
@@ -1426,10 +1479,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_dash = subparsers.add_parser("dashboard", help="Generate standalone interactive HTML dashboard")
     p_dash.add_argument("--title", default="STRING Database Analysis Dashboard", help="Dashboard title")
-    p_dash.add_argument("--map_file", help="Path to mapped proteins TSV/JSON")
-    p_dash.add_argument("--network_file", help="Path to network edges TSV/JSON")
-    p_dash.add_argument("--ppi_file", help="Path to PPI enrichment stats TSV/JSON")
-    p_dash.add_argument("--enrichment_file", help="Path to functional enrichment TSV/JSON")
+    p_dash.add_argument("--map_file", type=_non_empty_str, help="Path to mapped proteins TSV/JSON")
+    p_dash.add_argument("--network_file", type=_non_empty_str, help="Path to network edges TSV/JSON")
+    p_dash.add_argument("--ppi_file", type=_non_empty_str, help="Path to PPI enrichment stats TSV/JSON")
+    p_dash.add_argument("--enrichment_file", type=_non_empty_str, help="Path to functional enrichment TSV/JSON")
     p_dash.add_argument(
         "--fetch-structures",
         dest="fetch_structures",

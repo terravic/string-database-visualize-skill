@@ -27,6 +27,7 @@ import csv
 import gzip
 import heapq
 import html
+import http.client
 import io
 import json
 import logging
@@ -37,6 +38,7 @@ import stat
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, TextIO, Tuple
 
 LOGGER = logging.getLogger("dashboard_builder")
@@ -86,11 +88,32 @@ def _validate_https_url(url: str) -> str:
     """Allow only HTTPS URLs targeting approved bioinformatic hosts (blocks file:// and SSRF)."""
     parsed = urllib.parse.urlsplit(url)
     host = (parsed.hostname or "").rstrip(".").lower()
-    if parsed.scheme != "https" or not host or parsed.username or parsed.password:
+    if (
+        parsed.scheme != "https"
+        or not host
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+    ):
         raise ValueError(f"Refusing non-HTTPS or malformed URL: {url}")
+    # Accessing parsed.port validates port syntax and range (0-65535), raising ValueError if invalid.
+    _ = parsed.port
     if not any(host == suffix or host.endswith(f".{suffix}") for suffix in _ALLOWED_HOST_SUFFIXES):
         raise ValueError(f"Refusing URL outside approved bioinformatic hosts: {url}")
     return url
+
+
+class _HttpsOnlyProxyHandler(urllib.request.ProxyHandler):
+    """Apply environment HTTPS proxy settings without registering non-HTTPS schemes."""
+
+    def __init__(self) -> None:
+        super().__init__(proxies={})
+
+    def https_open(self, req: urllib.request.Request):
+        proxy = urllib.request.getproxies().get("https")
+        if not proxy:
+            return None
+        return self.proxy_open(req, proxy, "https")
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -109,6 +132,7 @@ def _build_https_opener() -> urllib.request.OpenerDirector:
     """Build an opener supporting only HTTPS (no file://, ftp://, or plaintext http://)."""
     opener = urllib.request.OpenerDirector()
     for handler in (
+        _HttpsOnlyProxyHandler(),
         urllib.request.HTTPSHandler(),
         urllib.request.HTTPDefaultErrorHandler(),
         _SafeRedirectHandler(),
@@ -135,12 +159,21 @@ def _http_get(url: str, timeout: float) -> Optional[bytes]:
     try:
         with _HTTPS_OPENER.open(request, timeout=timeout) as response:
             payload = response.read()
-            if (response.headers.get("Content-Encoding") or "").lower() == "gzip":
+            encoding = (response.headers.get("Content-Encoding") or "").strip().lower()
+            if encoding in ("gzip", "x-gzip") or payload.startswith(b"\x1f\x8b"):
                 payload = gzip.decompress(payload)
             return payload
     except urllib.error.HTTPError as exc:
         LOGGER.debug("HTTP %s from %s", exc.code, url)
-    except (urllib.error.URLError, TimeoutError, gzip.BadGzipFile, OSError) as exc:
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        gzip.BadGzipFile,
+        EOFError,
+        zlib.error,
+        OSError,
+    ) as exc:
         LOGGER.debug("Network failure for %s: %s", url, exc)
     return None
 
@@ -343,11 +376,17 @@ def _open_regular_text(filepath: Optional[str]) -> Optional[TextIO]:
     return handle
 
 
+def _is_blank_tsv_row(row: Sequence[str]) -> bool:
+    """Return True when every cell in ``row`` is empty or whitespace."""
+    return not row or all(not cell or cell.isspace() for cell in row)
+
+
 def _parse_tsv_header(reader: Any) -> List[str]:
     """Advance ``reader`` past blank lines and leading ``#`` comments to return the header."""
     for row in reader:
-        if row and not row[0].startswith("#"):
-            return [col.strip() for col in row]
+        if _is_blank_tsv_row(row) or row[0].lstrip().startswith("#"):
+            continue
+        return [col.strip() for col in row]
     return []
 
 
@@ -355,7 +394,7 @@ def _iter_tsv_dicts(reader: Any, header: Sequence[str]) -> Iterator[Dict[str, st
     """Yield stripped column dicts from the remaining rows of a TSV reader."""
     header_len = len(header)
     for row in reader:
-        if not row:
+        if _is_blank_tsv_row(row):
             continue
         if len(row) <= header_len:
             yield dict(zip(header, map(str.strip, row), strict=False))
@@ -462,7 +501,8 @@ def parse_pdb_ca_atoms(pdb_text: str) -> List[List[Any]]:
             x = float(line[30:38])
             y = float(line[38:46])
             z = float(line[46:54])
-            b = float(line[60:66]) if len(line) >= 66 else 0.0
+            b_field = line[60:66].strip()
+            b = float(b_field) if b_field else 0.0
         except ValueError:
             continue
         if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z) and math.isfinite(b)):
@@ -616,13 +656,14 @@ def _load_protein_seeds(
     with _open_records(map_file) as mapped_rows:
         for row in mapped_rows:
             query_item = str(row.get("queryItem") or "")
-            pname = str(row.get("preferredName") or query_item)
+            string_id = str(row.get("stringId") or "")
+            pname = str(row.get("preferredName") or query_item or string_id)
             raw_taxon = row.get("ncbiTaxonId")
             taxon = str(raw_taxon) if raw_taxon is not None else ""
             seeds.append((
                 query_item or pname,
                 pname,
-                str(row.get("stringId") or ""),
+                string_id,
                 str(row.get("annotation") or ""),
                 taxon,
                 str(row.get("taxonName") or ""),
@@ -1624,11 +1665,11 @@ def build_dashboard_html(
 </div>
 
 <!-- Macromolecular Structure & Biological Inspector Modal -->
-<div class="modal-overlay" id="proteinModal">
+<div class="modal-overlay" id="proteinModal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
   <div class="modal-content">
     <div class="modal-header">
       <h3 id="modalTitle" style="font-size: 1.25rem;">Protein Macromolecular Details</h3>
-      <button class="close-btn" id="closeModal">&times;</button>
+      <button type="button" class="close-btn" id="closeModal" aria-label="Close modal">&times;</button>
     </div>
 
     <!-- Modal Tabs -->
@@ -1964,12 +2005,13 @@ def build_dashboard_html(
       if (items[i].geneCount > maxGenes) maxGenes = items[i].geneCount;
     }}
 
-    const padLeft = 180;
+    const padLeft = Math.min(180, Math.max(80, Math.floor(width * 0.4)));
     const padRight = 40;
     const padTop = 30;
     const padBottom = 50;
     const chartW = width - padLeft - padRight;
     const chartH = height - padTop - padBottom;
+    if (chartW <= 0 || chartH <= 0) return;
     const rowStep = chartH / items.length;
 
     bubbleCtx.strokeStyle = palette.grid;
@@ -1998,7 +2040,8 @@ def build_dashboard_html(
       const radius = clamp((item.geneCount / maxGenes) * 16, 5, 16);
 
       bubbleCtx.fillStyle = palette.text;
-      const label = item.description.length > 24 ? item.description.substring(0, 24) + '...' : item.description;
+      const rawLabel = item.description || item.term;
+      const label = rawLabel.length > 24 ? rawLabel.substring(0, 24) + '...' : rawLabel;
       bubbleCtx.fillText(label, padLeft - 12, y + 4);
 
       bubbleCtx.beginPath();
@@ -2029,7 +2072,7 @@ def build_dashboard_html(
     a.href = url;
     a.download = 'functional_enrichment.csv';
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }});
 
   // ------------------------------------------------------------------
@@ -2205,6 +2248,8 @@ def build_dashboard_html(
   let startPan = {{ x: 0, y: 0 }};
   let draggedNode = null;
   let dragCanvasRect = null;
+  let dragStartScreen = {{ x: 0, y: 0 }};
+  let didDragGraph = false;
 
   function resizeGraphView() {{
     graphCanvasSize = resizeCanvasToParent(canvas);
@@ -2462,6 +2507,8 @@ def build_dashboard_html(
   canvas.addEventListener('mousedown', (e) => {{
     dragCanvasRect = canvas.getBoundingClientRect();
     const pos = getMousePos(e, dragCanvasRect);
+    dragStartScreen = {{ x: e.clientX, y: e.clientY }};
+    didDragGraph = false;
     draggedNode = findNodeAt(pos) || null;
     if (!draggedNode) {{
       isPanning = true;
@@ -2471,6 +2518,11 @@ def build_dashboard_html(
   }});
 
   window.addEventListener('mousemove', (e) => {{
+    if ((draggedNode || isPanning) && !didDragGraph) {{
+      const moveDx = e.clientX - dragStartScreen.x;
+      const moveDy = e.clientY - dragStartScreen.y;
+      if (moveDx * moveDx + moveDy * moveDy > 16) didDragGraph = true;
+    }}
     if (draggedNode) {{
       const pos = getMousePos(e, dragCanvasRect || canvas.getBoundingClientRect());
       draggedNode.x = pos.x;
@@ -2500,6 +2552,10 @@ def build_dashboard_html(
   }}, {{ passive: false }});
 
   canvas.addEventListener('click', (e) => {{
+    if (didDragGraph) {{
+      didDragGraph = false;
+      return;
+    }}
     const clicked = findNodeAt(getMousePos(e));
     if (clicked) {{
       selectProtein(clicked.id);
@@ -2548,6 +2604,7 @@ def build_dashboard_html(
   let isMolDragging = false;
   let lastMouseMol = {{ x: 0, y: 0 }};
   let highlightedDomainRange = null; // [start, end]
+  let pinnedDomainRange = null; // [start, end]
   let activeModalTab = 'tab3D';
   let molAnimFrame = null;
   let molLoadTimer = null;
@@ -2596,7 +2653,7 @@ def build_dashboard_html(
     molCanvasSize = resizeCanvasToParent(mol3dCanvas);
   }}
 
-  function getResidueColor(res, colorScheme, isHighlighted) {{
+  function getResidueColor(res, idx, colorScheme, isHighlighted) {{
     if (isHighlighted) return '#f59e0b';
     const [, , , plddt, resName, resNum] = res;
 
@@ -2607,7 +2664,8 @@ def build_dashboard_html(
       return '#FF7D45';
     }}
     if (colorScheme === 'spectrum') {{
-      const hue = Math.round((1 - resNum / (activeResidues.length || 1)) * 240);
+      const frac = activeResidues.length > 1 ? idx / (activeResidues.length - 1) : 0;
+      const hue = Math.round((1 - frac) * 240);
       return `hsl(${{hue}}, 85%, 55%)`;
     }}
     if (colorScheme === 'ss') {{
@@ -2635,7 +2693,7 @@ def build_dashboard_html(
         highlightedDomainRange && resNum >= highlightedDomainRange[0] && resNum <= highlightedDomainRange[1]
       );
       residueDomainFlags[i] = isHigh;
-      residueColors[i] = getResidueColor(res, scheme, isHigh);
+      residueColors[i] = getResidueColor(res, i, scheme, isHigh);
     }}
   }}
 
@@ -2832,6 +2890,7 @@ def build_dashboard_html(
     rotY = 0.5;
     molZoom = 1.0;
     highlightedDomainRange = null;
+    pinnedDomainRange = null;
     domainTrackBox.querySelectorAll('.domain-segment').forEach(s => s.classList.remove('active-highlight'));
     rebuildResidueColors();
     requestMolFrame();
@@ -2879,6 +2938,7 @@ def build_dashboard_html(
   function loadProtein3D(protein) {{
     currentProtein = protein;
     highlightedDomainRange = null;
+    pinnedDomainRange = null;
     lastProjected = [];
     lastHoveredResidue = null;
     molTooltip.style.display = 'none';
@@ -2964,27 +3024,33 @@ def build_dashboard_html(
     if (!hasDomains) return;
 
     const parseRange = (seg) => [Number.parseInt(seg.dataset.start, 10), Number.parseInt(seg.dataset.end, 10)];
+    const sameRange = (a, b) => Boolean(a && b && a[0] === b[0] && a[1] === b[1]);
     const segments = Array.from(domainTrackBox.querySelectorAll('.domain-segment'));
+    const syncSegmentHighlights = () => {{
+      segments.forEach(s => {{
+        s.classList.toggle('active-highlight', sameRange(parseRange(s), highlightedDomainRange));
+      }});
+    }};
     segments.forEach(seg => {{
       seg.addEventListener('mouseenter', () => {{
         highlightedDomainRange = parseRange(seg);
-        seg.classList.add('active-highlight');
+        syncSegmentHighlights();
         rebuildResidueColors();
         requestMolFrame();
       }});
 
       seg.addEventListener('mouseleave', () => {{
-        highlightedDomainRange = null;
-        seg.classList.remove('active-highlight');
+        highlightedDomainRange = pinnedDomainRange;
+        syncSegmentHighlights();
         rebuildResidueColors();
         requestMolFrame();
       }});
 
       seg.addEventListener('click', () => {{
         const range = parseRange(seg);
-        highlightedDomainRange = (highlightedDomainRange && highlightedDomainRange[0] === range[0]) ? null : range;
-        segments.forEach(s => s.classList.remove('active-highlight'));
-        if (highlightedDomainRange) seg.classList.add('active-highlight');
+        pinnedDomainRange = sameRange(pinnedDomainRange, range) ? null : range;
+        highlightedDomainRange = pinnedDomainRange;
+        syncSegmentHighlights();
         rebuildResidueColors();
         requestMolFrame();
       }});
@@ -3054,7 +3120,8 @@ def build_dashboard_html(
   }}
 
   function showProteinModal(protein) {{
-    modalTitle.textContent = `${{protein.preferredName}} (${{protein.taxonName || 'Taxon ' + protein.ncbiTaxonId}})`;
+    const taxonLabel = protein.taxonName || (protein.ncbiTaxonId ? `Taxon ${{protein.ncbiTaxonId}}` : '');
+    modalTitle.textContent = taxonLabel ? `${{protein.preferredName}} (${{taxonLabel}})` : protein.preferredName;
     modal.classList.add('active');
 
     if (molLoadTimer !== null) clearTimeout(molLoadTimer);
@@ -3079,6 +3146,9 @@ def build_dashboard_html(
   closeModal.addEventListener('click', hideProteinModal);
   modal.addEventListener('click', (e) => {{
     if (e.target === modal) hideProteinModal();
+  }});
+  document.addEventListener('keydown', (e) => {{
+    if (e.key === 'Escape' && modal.classList.contains('active')) hideProteinModal();
   }});
 
   applyTheme(readSavedTheme(), {{ persist: false }});

@@ -110,6 +110,14 @@ class TestEnrichmentFilteringPureLogic(unittest.TestCase):
             [],
         )
 
+    def test_json_enrichment_rejects_non_dict_and_does_not_stringify_none_category(self):
+        with self.assertRaises(ValueError):
+            filter_enrichment_records(["not-a-dict"])
+        self.assertEqual(
+            filter_enrichment_records([{"category": None, "term": "GO:1", "fdr": 0.01}], category="none"),
+            [],
+        )
+
 
 @live_string
 class TestEnrichmentFilteringLive(unittest.TestCase):

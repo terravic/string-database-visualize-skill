@@ -383,7 +383,7 @@ the full output schema.
 Generate a self-contained, responsive HTML dashboard for agent harnesses with HTML / iframe preview panes. Requires at least one input file; missing files are a hard error (exit code 1) rather than a silently empty dashboard.
 
 Features included in the dashboard:
-- Light and dark theme toggle with icon-only button (Sun / Moon SVG icons).
+- Icon-only 3-way Light / Dark / System theme selector (Sun / Moon / Monitor SVG icons) with `localStorage` persistence and live system-preference tracking.
 - Real-time physics simulation with drag-and-drop nodes, zooming, panning, anti-overlap constraints, and live minimum confidence score slider.
 - Metric summary cards (mapped proteins count, observed/expected edges, average node degree, PPI p-value) read directly from the PPI enrichment file.
 - Functional enrichment explorer with search filtering, category dropdown (KEGG, Reactome, GO Process, etc.), FDR significance bars, and CSV export.
