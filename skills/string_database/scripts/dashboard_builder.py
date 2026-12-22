@@ -34,12 +34,13 @@ import logging
 import math
 import operator
 import os
+import re
 import stat
 import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, TextIO, Tuple
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Sequence, Set, TextIO, Tuple
 
 LOGGER = logging.getLogger("dashboard_builder")
 
@@ -50,6 +51,11 @@ RCSB_DOWNLOAD_URL = "https://files.rcsb.org/download/{pdb_id}.pdb"
 USER_AGENT = "science-skills-string-dashboard/1.0"
 
 _ALLOWED_HOST_SUFFIXES = ("uniprot.org", "ebi.ac.uk", "rcsb.org")
+_VALID_HOSTNAME_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
+_SENSITIVE_REDIRECT_HEADERS = frozenset({"proxy-authorization", "authorization", "cookie"})
+_MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 
 DEFAULT_TIMEOUT = 10.0
 MAX_DOMAINS_PER_PROTEIN = 8
@@ -84,10 +90,26 @@ def _validate_timeout(timeout: float) -> float:
     return float(timeout)
 
 
+def _sanitize_url_for_log(url: str) -> str:
+    """Return a diagnostic URL summary omitting userinfo, query string, and fragment."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "<malformed url>"
+    netloc = parsed.netloc
+    if "@" in netloc:
+        netloc = "<REDACTED>@" + netloc.rsplit("@", 1)[1]
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+
+
 def _validate_https_url(url: str) -> str:
     """Allow only HTTPS URLs targeting approved bioinformatic hosts (blocks file:// and SSRF)."""
-    parsed = urllib.parse.urlsplit(url)
-    host = (parsed.hostname or "").rstrip(".").lower()
+    safe_diag_url = _sanitize_url_for_log(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError as exc:
+        raise ValueError(f"Refusing malformed URL: {safe_diag_url}") from exc
+    host = (parsed.hostname or "").lower()
     if (
         parsed.scheme != "https"
         or not host
@@ -95,12 +117,19 @@ def _validate_https_url(url: str) -> str:
         or parsed.password is not None
         or "@" in parsed.netloc
     ):
-        raise ValueError(f"Refusing non-HTTPS or malformed URL: {url}")
-    # Accessing parsed.port validates port syntax and range (0-65535), raising ValueError if invalid.
-    _ = parsed.port
+        raise ValueError(f"Refusing non-HTTPS or malformed URL: {safe_diag_url}")
+    if len(host) > 253 or not _VALID_HOSTNAME_RE.fullmatch(host):
+        raise ValueError(f"Refusing malformed host in URL: {safe_diag_url}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Refusing invalid port in URL: {safe_diag_url}") from exc
+    if port not in (None, 443):
+        raise ValueError(f"Refusing non-HTTPS port in URL: {safe_diag_url}")
     if not any(host == suffix or host.endswith(f".{suffix}") for suffix in _ALLOWED_HOST_SUFFIXES):
-        raise ValueError(f"Refusing URL outside approved bioinformatic hosts: {url}")
-    return url
+        raise ValueError(f"Refusing URL outside approved bioinformatic hosts: {safe_diag_url}")
+    safe_netloc = host if port is None else f"{host}:{port}"
+    return urllib.parse.urlunsplit(("https", safe_netloc, parsed.path or "/", parsed.query, ""))
 
 
 class _HttpsOnlyProxyHandler(urllib.request.ProxyHandler):
@@ -122,10 +151,15 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         resolved = urllib.parse.urljoin(req.full_url, newurl)
         try:
-            _validate_https_url(resolved)
+            safe_url = _validate_https_url(resolved)
         except ValueError as exc:
             raise urllib.error.URLError(f"Refusing redirect: {exc}") from exc
-        return super().redirect_request(req, fp, code, msg, headers, resolved)
+        new_req = super().redirect_request(req, fp, code, msg, headers, safe_url)
+        if new_req is not None:
+            for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                for key in [k for k in hdr_dict if k.lower() in _SENSITIVE_REDIRECT_HEADERS]:
+                    del hdr_dict[key]
+        return new_req
 
 
 def _build_https_opener() -> urllib.request.OpenerDirector:
@@ -145,26 +179,55 @@ def _build_https_opener() -> urllib.request.OpenerDirector:
 _HTTPS_OPENER = _build_https_opener()
 
 
+def _bounded_gzip_decompress(data: bytes, max_bytes: int) -> bytes:
+    """Decompress a gzip payload with an upper bound on decompressed size."""
+    with gzip.GzipFile(fileobj=io.BytesIO(data)) as gz:
+        out = gz.read(max_bytes + 1)
+    if len(out) > max_bytes:
+        raise ValueError(f"Decompressed payload exceeded maximum allowed size of {max_bytes} bytes")
+    return out
+
+
+def _decompress_response_bytes(
+    payload: bytes,
+    content_encoding: Optional[str],
+    *,
+    max_bytes: int = _MAX_RESPONSE_BYTES,
+) -> bytes:
+    """Decompress transport and payload gzip layers with an upper size bound."""
+    encoding = (content_encoding or "").strip().lower()
+    if payload and encoding in ("gzip", "x-gzip"):
+        payload = _bounded_gzip_decompress(payload, max_bytes)
+    if payload.startswith(b"\x1f\x8b"):
+        payload = _bounded_gzip_decompress(payload, max_bytes)
+    return payload
+
+
 def _http_get(url: str, timeout: float) -> Optional[bytes]:
     """Perform an HTTPS GET to an approved host, returning ``None`` on failure."""
     timeout = _validate_timeout(timeout)
     try:
-        _validate_https_url(url)
+        safe_url = _validate_https_url(url)
     except ValueError as exc:
         LOGGER.warning("%s", exc)
         return None
+    log_url = _sanitize_url_for_log(safe_url)
     request = urllib.request.Request(
-        url, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"}
+        safe_url, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"}
     )
     try:
         with _HTTPS_OPENER.open(request, timeout=timeout) as response:
-            payload = response.read()
-            encoding = (response.headers.get("Content-Encoding") or "").strip().lower()
-            if encoding in ("gzip", "x-gzip") or payload.startswith(b"\x1f\x8b"):
-                payload = gzip.decompress(payload)
-            return payload
+            payload = response.read(_MAX_RESPONSE_BYTES + 1)
+            if len(payload) > _MAX_RESPONSE_BYTES:
+                raise ValueError(
+                    f"HTTP response exceeded maximum allowed size of {_MAX_RESPONSE_BYTES} bytes"
+                )
+            return _decompress_response_bytes(
+                payload, response.headers.get("Content-Encoding"), max_bytes=_MAX_RESPONSE_BYTES
+            )
     except urllib.error.HTTPError as exc:
-        LOGGER.debug("HTTP %s from %s", exc.code, url)
+        exc.close()
+        LOGGER.debug("HTTP %s from %s", exc.code, log_url)
     except (
         urllib.error.URLError,
         http.client.HTTPException,
@@ -172,9 +235,10 @@ def _http_get(url: str, timeout: float) -> Optional[bytes]:
         gzip.BadGzipFile,
         EOFError,
         zlib.error,
+        ValueError,
         OSError,
     ) as exc:
-        LOGGER.debug("Network failure for %s: %s", url, exc)
+        LOGGER.debug("Network failure for %s: %s", log_url, exc)
     return None
 
 
@@ -186,7 +250,7 @@ def _http_get_json(url: str, timeout: float) -> Optional[Any]:
     try:
         return json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        LOGGER.debug("Malformed JSON from %s: %s", url, exc)
+        LOGGER.debug("Malformed JSON from %s: %s", _sanitize_url_for_log(url), exc)
         return None
 
 
@@ -328,7 +392,7 @@ def _safe_finite_float(value: Any, default: float = 0.0) -> float:
         return default
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return num if math.isfinite(num) else default
 
@@ -339,7 +403,7 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return default
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -417,6 +481,17 @@ def _peek_first_nonspace(handle: TextIO) -> str:
     return first_char
 
 
+def _iter_json_records(data: Any, filepath: Optional[str]) -> Iterator[Dict[str, Any]]:
+    """Validate a parsed JSON payload and yield its object records."""
+    if isinstance(data, list):
+        if any(not isinstance(row, dict) for row in data):
+            raise ValueError(f"Expected list of JSON objects in {filepath}")
+        return iter(data)
+    if isinstance(data, dict):
+        return iter((data,))
+    raise ValueError(f"Expected JSON object or list of objects in {filepath}")
+
+
 @contextlib.contextmanager
 def _open_records(filepath: Optional[str]) -> Iterator[Iterator[Dict[str, Any]]]:
     """Stream row dicts from a STRING TSV or JSON file, opening it at most once."""
@@ -430,15 +505,7 @@ def _open_records(filepath: Optional[str]) -> Iterator[Iterator[Dict[str, Any]]]
             yield iter(())
             return
         if first_char in ("[", "{"):
-            data = json.load(handle)
-            if isinstance(data, list):
-                if any(not isinstance(row, dict) for row in data):
-                    raise ValueError(f"Expected list of JSON objects in {filepath}")
-                yield iter(data)
-            elif isinstance(data, dict):
-                yield iter((data,))
-            else:
-                raise ValueError(f"Expected JSON object or list of objects in {filepath}")
+            yield _iter_json_records(json.load(handle), filepath)
             return
         reader = csv.reader(handle, delimiter="\t", quoting=csv.QUOTE_NONE)
         header = _parse_tsv_header(reader)
@@ -588,14 +655,17 @@ def _format_species_label(proteins: List[Dict[str, Any]]) -> str:
     return name or f"NCBI Taxon: {tid}"
 
 
+_VALID_PPI_SIGNIFICANCE = frozenset({"significant", "not-significant", "unknown"})
+
+
 def _format_ppi_significance(ppi_pval: Any) -> Tuple[str, str]:
-    """Return ``(color, subtext)`` derived from the actual PPI enrichment p-value."""
+    """Return ``(significance_state, subtext)`` derived from the actual PPI enrichment p-value."""
     val = _safe_finite_float(ppi_pval, default=math.nan)
     if math.isnan(val):
-        return "var(--text-muted)", "PPI enrichment not provided"
+        return "unknown", "PPI enrichment not provided"
     if val <= 0.05:
-        return "#10b981", "Significant network connectivity (p \u2264 0.05)"
-    return "var(--text-secondary)", "Not statistically significant (p > 0.05)"
+        return "significant", "Significant network connectivity (p \u2264 0.05)"
+    return "not-significant", "Not statistically significant (p > 0.05)"
 
 
 def _format_enrichment_subtext(max_fdr: Optional[float]) -> str:
@@ -607,23 +677,30 @@ def _format_enrichment_subtext(max_fdr: Optional[float]) -> str:
     return f"Max FDR: {max_fdr:.4f}"
 
 
-def _build_protein_record(
-    query_item: str,
-    preferred_name: str,
-    string_id: str,
-    annotation: str,
-    taxon_id: str,
-    taxon_name: str,
-    info: Dict[str, Any],
-) -> Dict[str, Any]:
+class _ProteinSeed(NamedTuple):
+    """Normalized protein metadata row prior to UniProt/structure resolution."""
+
+    query_item: str
+    preferred_name: str
+    string_id: str
+    annotation: str
+    taxon_id: str
+    taxon_name: str
+
+    @property
+    def cache_key(self) -> str:
+        return self.string_id or self.preferred_name
+
+
+def _build_protein_record(seed: _ProteinSeed, info: Dict[str, Any]) -> Dict[str, Any]:
     """Assemble one serialized protein entry for the dashboard payload."""
     return {
-        "queryItem": query_item,
-        "preferredName": preferred_name,
-        "stringId": string_id,
-        "annotation": annotation,
-        "ncbiTaxonId": taxon_id,
-        "taxonName": taxon_name,
+        "queryItem": seed.query_item,
+        "preferredName": seed.preferred_name,
+        "stringId": seed.string_id,
+        "annotation": seed.annotation,
+        "ncbiTaxonId": seed.taxon_id,
+        "taxonName": seed.taxon_name,
         "uniprotId": info["uniprot"],
         "pdbId": info["pdb"],
         "domainList": info["domain_list"],
@@ -650,9 +727,9 @@ def _load_edges(network_file: Optional[str]) -> List[Dict[str, Any]]:
 
 def _load_protein_seeds(
     map_file: Optional[str], edges: Sequence[Dict[str, Any]]
-) -> List[Tuple[str, str, str, str, str, str]]:
-    """Collect ``(query_item, preferred_name, string_id, annotation, taxon_id, taxon_name)`` rows."""
-    seeds: List[Tuple[str, str, str, str, str, str]] = []
+) -> List[_ProteinSeed]:
+    """Collect normalized protein seed records from the map file or network edges."""
+    seeds: List[_ProteinSeed] = []
     with _open_records(map_file) as mapped_rows:
         for row in mapped_rows:
             query_item = str(row.get("queryItem") or "")
@@ -660,13 +737,13 @@ def _load_protein_seeds(
             pname = str(row.get("preferredName") or query_item or string_id)
             raw_taxon = row.get("ncbiTaxonId")
             taxon = str(raw_taxon) if raw_taxon is not None else ""
-            seeds.append((
-                query_item or pname,
-                pname,
-                string_id,
-                str(row.get("annotation") or ""),
-                taxon,
-                str(row.get("taxonName") or ""),
+            seeds.append(_ProteinSeed(
+                query_item=query_item or pname,
+                preferred_name=pname,
+                string_id=string_id,
+                annotation=str(row.get("annotation") or ""),
+                taxon_id=taxon,
+                taxon_name=str(row.get("taxonName") or ""),
             ))
     if seeds or not edges:
         return seeds
@@ -678,27 +755,25 @@ def _load_protein_seeds(
             if not node_name or node_name in seen_nodes:
                 continue
             seen_nodes.add(node_name)
-            seeds.append((
-                node_name,
-                node_name,
-                node_name,
-                "Derived from interaction network edges",
-                "",
-                "",
+            seeds.append(_ProteinSeed(
+                query_item=node_name,
+                preferred_name=node_name,
+                string_id=node_name,
+                annotation="Derived from interaction network edges",
+                taxon_id="",
+                taxon_name="",
             ))
     return seeds
 
 
 def _resolve_protein_assets(
-    seeds: Sequence[Tuple[str, str, str, str, str, str]],
+    seeds: Sequence[_ProteinSeed],
     timeout: float,
 ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, List[List[Any]]], Dict[str, str]]:
     """Concurrently resolve unique UniProt annotations and 3D structures with bounded concurrency."""
-    unique_targets: Dict[str, Tuple[str, str, str]] = {}
-    for _, pname, string_id, _, taxon, _ in seeds:
-        cache_key = string_id or pname
-        if cache_key not in unique_targets:
-            unique_targets[cache_key] = (pname, string_id, taxon)
+    unique_targets: Dict[str, _ProteinSeed] = {}
+    for seed in seeds:
+        unique_targets.setdefault(seed.cache_key, seed)
     if not unique_targets:
         return {}, {}, {}
 
@@ -708,12 +783,12 @@ def _resolve_protein_assets(
         ann_futures = {
             pool.submit(
                 resolve_protein_annotation,
-                preferred_name=pname,
-                string_id=string_id,
-                taxon_id=taxon,
+                preferred_name=seed.preferred_name,
+                string_id=seed.string_id,
+                taxon_id=seed.taxon_id,
                 timeout=timeout,
             ): cache_key
-            for cache_key, (pname, string_id, taxon) in unique_targets.items()
+            for cache_key, seed in unique_targets.items()
         }
         for future in concurrent.futures.as_completed(ann_futures):
             annotations[ann_futures[future]] = future.result()
@@ -734,12 +809,12 @@ def _resolve_protein_assets(
 
     structures: Dict[str, List[List[Any]]] = {}
     structure_sources: Dict[str, str] = {}
-    for _, pname, string_id, _, _, _ in seeds:
-        info = annotations[string_id or pname]
+    for seed in seeds:
+        info = annotations[seed.cache_key]
         coords, source = struct_cache.get((info["uniprot"], info["pdb"]), ([], ""))
         if coords:
-            structures[pname] = coords
-            structure_sources[pname] = source
+            structures[seed.preferred_name] = coords
+            structure_sources[seed.preferred_name] = source
     return annotations, structures, structure_sources
 
 
@@ -817,16 +892,8 @@ def build_dashboard_html(
         annotations, structures, structure_sources = {}, {}, {}
 
     proteins = [
-        _build_protein_record(
-            query_item=query_item,
-            preferred_name=pname,
-            string_id=string_id,
-            annotation=annotation,
-            taxon_id=taxon,
-            taxon_name=taxon_name,
-            info=annotations.get(string_id or pname) or _empty_annotation(),
-        )
-        for query_item, pname, string_id, annotation, taxon, taxon_name in seeds
+        _build_protein_record(seed, annotations.get(seed.cache_key) or _empty_annotation())
+        for seed in seeds
     ]
 
     ppi_data = parse_ppi_stats(ppi_file)
@@ -839,7 +906,7 @@ def build_dashboard_html(
     top_enrichment, enrichment_count, max_fdr, categories = _load_enrichment(enrichment_file)
 
     species_label = _format_species_label(proteins)
-    ppi_pval_color, ppi_subtext = _format_ppi_significance(ppi_pval)
+    ppi_significance, ppi_subtext = _format_ppi_significance(ppi_pval)
     enrichment_subtext = _format_enrichment_subtext(max_fdr)
 
     app_data = {
@@ -865,31 +932,85 @@ def build_dashboard_html(
         enrichment_count,
         len(structures),
     )
-    data_json = _serialize_js_json(app_data)
+    return _render_dashboard_template(_DashboardTemplateContext(
+        title=title,
+        nodes_count=nodes_count,
+        species_label=species_label,
+        edges_count=edges_count,
+        expected_edges=exp_edges,
+        avg_degree=avg_degree,
+        ppi_significance=ppi_significance,
+        ppi_pval=ppi_pval,
+        ppi_subtext=ppi_subtext,
+        enrichment_count=enrichment_count,
+        enrichment_subtext=enrichment_subtext,
+        app_data=app_data,
+    ))
 
 
-    return f"""<!DOCTYPE html>
+class _DashboardTemplateContext(NamedTuple):
+    """Raw, unescaped values rendered with context-specific escaping by ``_render_dashboard_template``."""
+
+    title: str
+    nodes_count: Any
+    species_label: str
+    edges_count: Any
+    expected_edges: Any
+    avg_degree: Any
+    ppi_significance: str
+    ppi_pval: Any
+    ppi_subtext: str
+    enrichment_count: int
+    enrichment_subtext: str
+    app_data: Dict[str, Any]
+
+
+_TEMPLATE_TOKEN_RE = re.compile(r"__[A-Z][A-Z0-9_]*__")
+
+
+def _render_dashboard_template(ctx: _DashboardTemplateContext) -> str:
+    """Substitute dashboard template tokens in a single pass with context-specific escaping."""
+    if ctx.ppi_significance not in _VALID_PPI_SIGNIFICANCE:
+        raise ValueError(f"Invalid PPI significance state: {ctx.ppi_significance!r}")
+    replacements = {
+        "__DASHBOARD_TITLE__": html.escape(str(ctx.title)),
+        "__NODES_COUNT__": html.escape(str(ctx.nodes_count)),
+        "__SPECIES_LABEL__": html.escape(str(ctx.species_label)),
+        "__EDGES_COUNT__": html.escape(str(ctx.edges_count)),
+        "__EXPECTED_EDGES__": html.escape(str(ctx.expected_edges)),
+        "__AVG_DEGREE__": html.escape(str(ctx.avg_degree)),
+        "__PPI_SIGNIFICANCE__": ctx.ppi_significance,
+        "__PPI_PVAL__": html.escape(str(ctx.ppi_pval)),
+        "__PPI_SUBTEXT__": html.escape(str(ctx.ppi_subtext)),
+        "__ENRICHMENT_COUNT__": html.escape(str(ctx.enrichment_count)),
+        "__ENRICHMENT_SUBTEXT__": html.escape(str(ctx.enrichment_subtext)),
+        "__APP_DATA_JSON__": _serialize_js_json(ctx.app_data),
+    }
+    return _TEMPLATE_TOKEN_RE.sub(lambda match: replacements[match.group(0)], _DASHBOARD_HTML_TEMPLATE)
+
+
+_DASHBOARD_HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>{html.escape(title)}</title>
+<title>__DASHBOARD_TITLE__</title>
 <script>
   // Resolve saved/system theme before first paint to prevent a light/dark flash (FOUC).
-  (function() {{
+  (function() {
     var mode = 'system';
-    try {{
+    try {
       var saved = localStorage.getItem('string-dashboard-theme');
       if (saved === 'light' || saved === 'dark' || saved === 'system') mode = saved;
-    }} catch (e) {{}}
+    } catch (e) {}
     var prefersDark = Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
     var effective = mode;
     if (effective === 'system') effective = prefersDark ? 'dark' : 'light';
     document.documentElement.setAttribute('data-theme', effective);
-  }})();
+  })();
 </script>
 <style>
-  :root {{
+  :root {
     color-scheme: light;
     --bg-primary: #ffffff;
     --bg-secondary: #f8fafc;
@@ -909,9 +1030,9 @@ def build_dashboard_html(
     --canvas-3d-bg: #0b0f19;
     --controls-bg: rgba(255, 255, 255, 0.9);
     --track-bg: #e2e8f0;
-  }}
+  }
 
-  :root[data-theme="dark"] {{
+  :root[data-theme="dark"] {
     color-scheme: dark;
     --bg-primary: #0b0f19;
     --bg-secondary: #111827;
@@ -931,33 +1052,33 @@ def build_dashboard_html(
     --canvas-3d-bg: #030712;
     --controls-bg: rgba(31, 41, 55, 0.9);
     --track-bg: #1e293b;
-  }}
+  }
 
-  * {{
+  * {
     box-sizing: border-box;
     margin: 0;
     padding: 0;
-  }}
+  }
 
-  body {{
+  body {
     font-family: system-ui, sans-serif;
     background-color: var(--bg-secondary);
     color: var(--text-primary);
     line-height: 1.5;
     padding: 1.25rem;
     transition: background-color 0.2s ease, color 0.2s ease;
-  }}
+  }
 
-  .dashboard-container {{
+  .dashboard-container {
     max-width: 1440px;
     margin: 0 auto;
     display: flex;
     flex-direction: column;
     gap: 1.25rem;
-  }}
+  }
 
   /* Header */
-  .dashboard-header {{
+  .dashboard-header {
     display: flex;
     justify-content: space-between;
     align-items: center;
@@ -966,27 +1087,27 @@ def build_dashboard_html(
     border-radius: 0.75rem;
     border: 1px solid var(--border-color);
     box-shadow: var(--card-shadow);
-  }}
+  }
 
-  .header-titles h1 {{
+  .header-titles h1 {
     font-size: 1.35rem;
     font-weight: 700;
     color: var(--text-primary);
-  }}
+  }
 
-  .header-titles p {{
+  .header-titles p {
     font-size: 0.85rem;
     color: var(--text-secondary);
     margin-top: 0.2rem;
-  }}
+  }
 
-  .header-controls {{
+  .header-controls {
     display: flex;
     align-items: center;
     gap: 0.75rem;
-  }}
+  }
 
-  .theme-selector {{
+  .theme-selector {
     display: inline-flex;
     align-items: center;
     gap: 2px;
@@ -994,9 +1115,9 @@ def build_dashboard_html(
     background-color: var(--bg-secondary);
     border: 1px solid var(--border-color);
     border-radius: 0.5rem;
-  }}
+  }
 
-  .theme-selector-btn {{
+  .theme-selector-btn {
     background: transparent;
     border: 1px solid transparent;
     border-radius: 0.375rem;
@@ -1009,26 +1130,26 @@ def build_dashboard_html(
     transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
     width: 2rem;
     height: 2rem;
-  }}
+  }
 
-  .theme-selector-btn:hover {{
+  .theme-selector-btn:hover {
     color: var(--text-primary);
     background-color: var(--table-header);
-  }}
+  }
 
-  .theme-selector-btn:focus-visible {{
+  .theme-selector-btn:focus-visible {
     outline: 2px solid var(--accent-blue);
     outline-offset: 1px;
-  }}
+  }
 
-  .theme-selector-btn[aria-pressed="true"] {{
+  .theme-selector-btn[aria-pressed="true"] {
     background-color: var(--bg-card);
     color: var(--badge-text);
     border-color: var(--border-color);
     box-shadow: var(--card-shadow);
-  }}
+  }
 
-  .theme-selector-btn svg {{
+  .theme-selector-btn svg {
     width: 15px;
     height: 15px;
     display: block;
@@ -1038,58 +1159,70 @@ def build_dashboard_html(
     stroke-width: 2;
     stroke-linecap: round;
     stroke-linejoin: round;
-  }}
+  }
 
   /* Metrics Grid */
-  .metrics-grid {{
+  .metrics-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
     gap: 1rem;
-  }}
+  }
 
-  .metric-card {{
+  .metric-card {
     background-color: var(--bg-card);
     padding: 1rem 1.25rem;
     border-radius: 0.75rem;
     border: 1px solid var(--border-color);
     box-shadow: var(--card-shadow);
-  }}
+  }
 
-  .metric-label {{
+  .metric-label {
     font-size: 0.75rem;
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.05em;
     color: var(--text-muted);
-  }}
+  }
 
-  .metric-value {{
+  .metric-value {
     font-size: 1.5rem;
     font-weight: 700;
     color: var(--text-primary);
     margin-top: 0.25rem;
-  }}
+  }
 
-  .metric-subtext {{
+  .metric-value[data-significance="significant"] {
+    color: #10b981;
+  }
+
+  .metric-value[data-significance="not-significant"] {
+    color: var(--text-secondary);
+  }
+
+  .metric-value[data-significance="unknown"] {
+    color: var(--text-muted);
+  }
+
+  .metric-subtext {
     font-size: 0.75rem;
     color: var(--text-secondary);
     margin-top: 0.2rem;
-  }}
+  }
 
   /* Content Layout */
-  .content-layout {{
+  .content-layout {
     display: grid;
     grid-template-columns: 1fr;
     gap: 1.25rem;
-  }}
+  }
 
-  @media (min-width: 1024px) {{
-    .content-layout {{
+  @media (min-width: 1024px) {
+    .content-layout {
       grid-template-columns: 1.1fr 0.9fr;
-    }}
-  }}
+    }
+  }
 
-  .card {{
+  .card {
     background-color: var(--bg-card);
     border-radius: 0.75rem;
     border: 1px solid var(--border-color);
@@ -1098,29 +1231,29 @@ def build_dashboard_html(
     display: flex;
     flex-direction: column;
     gap: 1rem;
-  }}
+  }
 
-  .card-header {{
+  .card-header {
     display: flex;
     justify-content: space-between;
     align-items: center;
     border-bottom: 1px solid var(--border-color);
     padding-bottom: 0.75rem;
-  }}
+  }
 
-  .card-header h2 {{
+  .card-header h2 {
     font-size: 1.1rem;
     font-weight: 600;
-  }}
+  }
 
-  .toolbar-group {{
+  .toolbar-group {
     display: flex;
     align-items: center;
     gap: 0.5rem;
     flex-wrap: wrap;
-  }}
+  }
 
-  .select-sm, .btn-sm {{
+  .select-sm, .btn-sm {
     padding: 0.35rem 0.6rem;
     border-radius: 0.375rem;
     border: 1px solid var(--border-color);
@@ -1128,16 +1261,16 @@ def build_dashboard_html(
     color: var(--text-primary);
     font-size: 0.8rem;
     cursor: pointer;
-  }}
+  }
 
-  .btn-sm.active {{
+  .btn-sm.active {
     background-color: var(--accent-blue);
     color: #ffffff;
     border-color: var(--accent-blue);
-  }}
+  }
 
   /* Interactive Network Graph */
-  .graph-wrapper {{
+  .graph-wrapper {
     position: relative;
     width: 100%;
     height: 480px;
@@ -1145,20 +1278,20 @@ def build_dashboard_html(
     border-radius: 0.5rem;
     border: 1px solid var(--border-color);
     overflow: hidden;
-  }}
+  }
 
-  canvas#networkCanvas {{
+  canvas#networkCanvas {
     width: 100%;
     height: 100%;
     display: block;
     cursor: grab;
-  }}
+  }
 
-  canvas#networkCanvas:active {{
+  canvas#networkCanvas:active {
     cursor: grabbing;
-  }}
+  }
 
-  .graph-controls {{
+  .graph-controls {
     position: absolute;
     bottom: 0.75rem;
     left: 0.75rem;
@@ -1174,29 +1307,29 @@ def build_dashboard_html(
     font-size: 0.8rem;
     flex-wrap: wrap;
     gap: 0.5rem;
-  }}
+  }
 
-  .score-slider-group {{
+  .score-slider-group {
     display: flex;
     align-items: center;
     gap: 0.5rem;
-  }}
+  }
 
-  .score-slider-group input {{
+  .score-slider-group input {
     width: 90px;
-  }}
+  }
 
   /* Protein Chips */
-  .protein-chips {{
+  .protein-chips {
     display: flex;
     flex-wrap: wrap;
     gap: 0.4rem;
     max-height: 120px;
     overflow-y: auto;
     padding-right: 0.25rem;
-  }}
+  }
 
-  .protein-chip {{
+  .protein-chip {
     background-color: var(--badge-bg);
     color: var(--badge-text);
     border: 1px solid var(--border-color);
@@ -1206,43 +1339,43 @@ def build_dashboard_html(
     font-weight: 600;
     cursor: pointer;
     transition: all 0.15s ease;
-  }}
+  }
 
-  .protein-chip:hover {{
+  .protein-chip:hover {
     filter: brightness(0.92);
     transform: translateY(-1px);
-  }}
+  }
 
-  .protein-chip.active-focus {{
+  .protein-chip.active-focus {
     background-color: #f59e0b;
     color: #ffffff;
     border-color: #d97706;
-  }}
+  }
 
   /* Table & Chart Controls */
-  .table-controls {{
+  .table-controls {
     display: flex;
     flex-wrap: wrap;
     gap: 0.5rem;
     justify-content: space-between;
     align-items: center;
-  }}
+  }
 
-  .search-input, .category-select {{
+  .search-input, .category-select {
     padding: 0.4rem 0.7rem;
     border-radius: 0.375rem;
     border: 1px solid var(--border-color);
     background-color: var(--bg-primary);
     color: var(--text-primary);
     font-size: 0.85rem;
-  }}
+  }
 
-  .search-input {{
+  .search-input {
     flex: 1;
     min-width: 140px;
-  }}
+  }
 
-  .btn-export {{
+  .btn-export {
     padding: 0.4rem 0.7rem;
     border-radius: 0.375rem;
     border: 1px solid var(--border-color);
@@ -1251,27 +1384,27 @@ def build_dashboard_html(
     font-size: 0.85rem;
     cursor: pointer;
     font-weight: 600;
-  }}
+  }
 
-  .btn-export:hover {{
+  .btn-export:hover {
     background-color: var(--table-header);
-  }}
+  }
 
-  .table-wrapper {{
+  .table-wrapper {
     overflow-x: auto;
     max-height: 480px;
     border: 1px solid var(--border-color);
     border-radius: 0.5rem;
-  }}
+  }
 
-  table {{
+  table {
     width: 100%;
     border-collapse: collapse;
     font-size: 0.85rem;
     text-align: left;
-  }}
+  }
 
-  th {{
+  th {
     background-color: var(--table-header);
     padding: 0.6rem 0.75rem;
     font-weight: 600;
@@ -1280,23 +1413,23 @@ def build_dashboard_html(
     top: 0;
     z-index: 2;
     border-bottom: 1px solid var(--border-color);
-  }}
+  }
 
-  td {{
+  td {
     padding: 0.6rem 0.75rem;
     border-bottom: 1px solid var(--border-color);
-  }}
+  }
 
-  tr.highlighted-pathway td {{
+  tr.highlighted-pathway td {
     background-color: rgba(245, 158, 11, 0.15) !important;
-  }}
+  }
 
-  tr:hover td {{
+  tr:hover td {
     background-color: var(--table-hover);
     cursor: pointer;
-  }}
+  }
 
-  .category-pill {{
+  .category-pill {
     display: inline-block;
     padding: 0.15rem 0.45rem;
     border-radius: 0.25rem;
@@ -1304,23 +1437,23 @@ def build_dashboard_html(
     font-weight: 600;
     background-color: var(--badge-bg);
     color: var(--badge-text);
-  }}
+  }
 
-  .fdr-bar-container {{
+  .fdr-bar-container {
     display: flex;
     align-items: center;
     gap: 0.5rem;
-  }}
+  }
 
-  .fdr-bar {{
+  .fdr-bar {
     height: 0.5rem;
     border-radius: 0.25rem;
     background-color: var(--bar-fill);
     min-width: 4px;
-  }}
+  }
 
   /* Dot / Bubble Plot Container */
-  .bubble-plot-wrapper {{
+  .bubble-plot-wrapper {
     position: relative;
     width: 100%;
     height: 480px;
@@ -1329,16 +1462,16 @@ def build_dashboard_html(
     border: 1px solid var(--border-color);
     overflow: hidden;
     display: none;
-  }}
+  }
 
-  canvas#bubbleCanvas {{
+  canvas#bubbleCanvas {
     width: 100%;
     height: 100%;
     display: block;
-  }}
+  }
 
   /* Modal Dialog */
-  .modal-overlay {{
+  .modal-overlay {
     display: none;
     position: fixed;
     top: 0;
@@ -1351,13 +1484,13 @@ def build_dashboard_html(
     justify-content: center;
     align-items: center;
     padding: 1rem;
-  }}
+  }
 
-  .modal-overlay.active {{
+  .modal-overlay.active {
     display: flex;
-  }}
+  }
 
-  .modal-content {{
+  .modal-content {
     background-color: var(--bg-card);
     border: 1px solid var(--border-color);
     border-radius: 0.75rem;
@@ -1370,25 +1503,25 @@ def build_dashboard_html(
     flex-direction: column;
     gap: 1.25rem;
     box-shadow: 0 25px 50px -12px rgb(0 0 0 / 0.35);
-  }}
+  }
 
-  .modal-header {{
+  .modal-header {
     display: flex;
     justify-content: space-between;
     align-items: center;
     border-bottom: 1px solid var(--border-color);
     padding-bottom: 0.75rem;
-  }}
+  }
 
-  .modal-tabs {{
+  .modal-tabs {
     display: flex;
     gap: 0.5rem;
     border-bottom: 1px solid var(--border-color);
     padding-bottom: 0.5rem;
     flex-wrap: wrap;
-  }}
+  }
 
-  .modal-tab-btn {{
+  .modal-tab-btn {
     padding: 0.4rem 0.8rem;
     border-radius: 0.375rem;
     border: 1px solid transparent;
@@ -1397,24 +1530,24 @@ def build_dashboard_html(
     font-size: 0.85rem;
     font-weight: 600;
     cursor: pointer;
-  }}
+  }
 
-  .modal-tab-btn.active {{
+  .modal-tab-btn.active {
     background-color: var(--badge-bg);
     color: var(--badge-text);
     border-color: var(--border-color);
-  }}
+  }
 
-  .tab-pane {{
+  .tab-pane {
     display: none;
-  }}
+  }
 
-  .tab-pane.active {{
+  .tab-pane.active {
     display: block;
-  }}
+  }
 
   /* Native 3D Mol Canvas Viewer */
-  .viewer-3d-box {{
+  .viewer-3d-box {
     position: relative;
     width: 100%;
     height: 400px;
@@ -1422,28 +1555,28 @@ def build_dashboard_html(
     border-radius: 0.5rem;
     border: 1px solid var(--border-color);
     overflow: hidden;
-  }}
+  }
 
-  canvas#mol3dCanvas {{
+  canvas#mol3dCanvas {
     width: 100%;
     height: 100%;
     display: block;
     cursor: grab;
-  }}
+  }
 
-  canvas#mol3dCanvas:active {{
+  canvas#mol3dCanvas:active {
     cursor: grabbing;
-  }}
+  }
 
-  .viewer-toolbar {{
+  .viewer-toolbar {
     display: flex;
     align-items: center;
     gap: 0.5rem;
     flex-wrap: wrap;
     margin-bottom: 0.75rem;
-  }}
+  }
 
-  .plddt-legend {{
+  .plddt-legend {
     display: flex;
     align-items: center;
     gap: 0.75rem;
@@ -1451,22 +1584,22 @@ def build_dashboard_html(
     margin-top: 0.5rem;
     color: var(--text-secondary);
     flex-wrap: wrap;
-  }}
+  }
 
-  .plddt-item {{
+  .plddt-item {
     display: flex;
     align-items: center;
     gap: 0.3rem;
-  }}
+  }
 
-  .plddt-color-box {{
+  .plddt-color-box {
     width: 12px;
     height: 12px;
     border-radius: 2px;
-  }}
+  }
 
   /* Interactive Domain Architecture Track */
-  .domain-track-box {{
+  .domain-track-box {
     background-color: var(--bg-secondary);
     border: 1px solid var(--border-color);
     border-radius: 0.5rem;
@@ -1475,9 +1608,9 @@ def build_dashboard_html(
     display: flex;
     flex-direction: column;
     gap: 0.6rem;
-  }}
+  }
 
-  .domain-track-bar {{
+  .domain-track-bar {
     position: relative;
     width: 100%;
     height: 28px;
@@ -1485,9 +1618,9 @@ def build_dashboard_html(
     border-radius: 6px;
     overflow: hidden;
     border: 1px solid var(--border-color);
-  }}
+  }
 
-  .domain-segment {{
+  .domain-segment {
     position: absolute;
     top: 0;
     bottom: 0;
@@ -1504,26 +1637,26 @@ def build_dashboard_html(
     text-overflow: ellipsis;
     white-space: nowrap;
     padding: 0 4px;
-  }}
+  }
 
-  .domain-segment:hover {{
+  .domain-segment:hover {
     filter: brightness(1.15);
     z-index: 5;
     box-shadow: 0 0 8px rgba(255,255,255,0.6);
-  }}
+  }
 
-  .domain-segment.active-highlight {{
+  .domain-segment.active-highlight {
     box-shadow: 0 0 10px #f59e0b;
     border: 2px solid #ffffff;
-  }}
+  }
 
-  .close-btn {{
+  .close-btn {
     background: transparent;
     border: none;
     font-size: 1.5rem;
     cursor: pointer;
     color: var(--text-muted);
-  }}
+  }
 </style>
 </head>
 <body>
@@ -1532,7 +1665,7 @@ def build_dashboard_html(
 
   <header class="dashboard-header">
     <div class="header-titles">
-      <h1>{html.escape(title)}</h1>
+      <h1>__DASHBOARD_TITLE__</h1>
       <p>STRING Database API v12.0 Interactive Analysis & 3D Macromolecular Suite</p>
     </div>
     <div class="header-controls">
@@ -1561,28 +1694,28 @@ def build_dashboard_html(
   <section class="metrics-grid">
     <div class="metric-card">
       <div class="metric-label">Mapped Proteins</div>
-      <div class="metric-value" id="valNodes">{html.escape(str(nodes_count))}</div>
-      <div class="metric-subtext">{html.escape(species_label)}</div>
+      <div class="metric-value" id="valNodes">__NODES_COUNT__</div>
+      <div class="metric-subtext">__SPECIES_LABEL__</div>
     </div>
     <div class="metric-card">
       <div class="metric-label">Total Interactions</div>
-      <div class="metric-value" id="valEdges">{html.escape(str(edges_count))}</div>
-      <div class="metric-subtext">Expected: {html.escape(str(exp_edges))}</div>
+      <div class="metric-value" id="valEdges">__EDGES_COUNT__</div>
+      <div class="metric-subtext">Expected: __EXPECTED_EDGES__</div>
     </div>
     <div class="metric-card">
       <div class="metric-label">Average Node Degree</div>
-      <div class="metric-value" id="valDegree">{html.escape(str(avg_degree))}</div>
+      <div class="metric-value" id="valDegree">__AVG_DEGREE__</div>
       <div class="metric-subtext">Interactions per protein</div>
     </div>
     <div class="metric-card">
       <div class="metric-label">PPI Enrichment p-value</div>
-      <div class="metric-value" id="valPval" style="color: {ppi_pval_color};">{html.escape(str(ppi_pval))}</div>
-      <div class="metric-subtext">{html.escape(ppi_subtext)}</div>
+      <div class="metric-value" id="valPval" data-significance="__PPI_SIGNIFICANCE__">__PPI_PVAL__</div>
+      <div class="metric-subtext">__PPI_SUBTEXT__</div>
     </div>
     <div class="metric-card">
       <div class="metric-label">Enriched Pathways</div>
-      <div class="metric-value" id="valPathways">{enrichment_count}</div>
-      <div class="metric-subtext">{html.escape(enrichment_subtext)}</div>
+      <div class="metric-value" id="valPathways">__ENRICHMENT_COUNT__</div>
+      <div class="metric-subtext">__ENRICHMENT_SUBTEXT__</div>
     </div>
   </section>
 
@@ -1616,7 +1749,7 @@ def build_dashboard_html(
             <input type="range" id="scoreSlider" min="0.40" max="0.99" step="0.05" value="0.40">
             <span id="scoreDisplay">0.40</span>
           </div>
-          <div id="activeCountsDisplay" style="color:var(--text-secondary);">Showing {html.escape(str(edges_count))} edges</div>
+          <div id="activeCountsDisplay" style="color:var(--text-secondary);">Showing __EDGES_COUNT__ edges</div>
         </div>
       </div>
     </div>
@@ -1739,33 +1872,48 @@ def build_dashboard_html(
   </div>
 </div>
 
+<script id="appDataJson" type="application/json">__APP_DATA_JSON__</script>
 <script>
-  const appData = {data_json};
+  const appData = JSON.parse(document.getElementById('appDataJson').textContent);
+  const structuresMap = new Map(Object.entries(appData.structures || {}));
+  const structureSourcesMap = new Map(Object.entries(appData.structureSources || {}));
 
   // Shared UI & Canvas Utilities
-  const HTML_ESCAPE_MAP = {{ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }};
-  const HTML_ESCAPE_RE = /[&<>"']/g;
   const clamp = (val, lo, hi) => Math.min(hi, Math.max(lo, val));
 
-  function escapeHtml(str) {{
-    if (str === null || str === undefined) return '';
-    return String(str).replace(HTML_ESCAPE_RE, ch => HTML_ESCAPE_MAP[ch]);
-  }}
+  function createEl(tag, opts = {}, ...children) {
+    const node = document.createElement(tag);
+    if (opts.className) node.className = opts.className;
+    if (opts.id) node.id = opts.id;
+    if (opts.text !== undefined) node.textContent = String(opts.text);
+    if (opts.title !== undefined) node.title = String(opts.title);
+    if (opts.style) Object.assign(node.style, opts.style);
+    if (opts.dataset) Object.assign(node.dataset, opts.dataset);
+    if (opts.attrs) {
+      for (const [key, val] of Object.entries(opts.attrs)) node.setAttribute(key, String(val));
+    }
+    for (const child of children) {
+      if (child !== null && child !== undefined && child !== false) {
+        node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+      }
+    }
+    return node;
+  }
 
-  function resizeCanvasToParent(canvasEl, parentEl = canvasEl.parentElement) {{
+  function resizeCanvasToParent(canvasEl, parentEl = canvasEl.parentElement) {
     const rect = parentEl.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
     const targetW = Math.round(rect.width * dpr);
     const targetH = Math.round(rect.height * dpr);
-    if (canvasEl.width !== targetW || canvasEl.height !== targetH) {{
+    if (canvasEl.width !== targetW || canvasEl.height !== targetH) {
       canvasEl.width = targetW;
       canvasEl.height = targetH;
-    }}
-    return {{ width: rect.width, height: rect.height, dpr }};
-  }}
+    }
+    return { width: rect.width, height: rect.height, dpr };
+  }
 
-  const CANVAS_PALETTE = {{
-    light: {{
+  const CANVAS_PALETTE = {
+    light: {
       text: '#475569',
       grid: '#e2e8f0',
       bubbleFill: 'rgba(37, 99, 235, 0.75)',
@@ -1776,8 +1924,8 @@ def build_dashboard_html(
       nodeMutedFill: '#cbd5e1',
       nodeStroke: '#1d4ed8',
       nodeMutedLabel: '#64748b',
-    }},
-    dark: {{
+    },
+    dark: {
       text: '#d1d5db',
       grid: '#374151',
       bubbleFill: 'rgba(96, 165, 250, 0.75)',
@@ -1788,8 +1936,8 @@ def build_dashboard_html(
       nodeMutedFill: '#374151',
       nodeStroke: '#93c5fd',
       nodeMutedLabel: '#9ca3af',
-    }},
-  }};
+    },
+  };
 
   // Theme Management (Light / Dark / System)
   const THEME_STORAGE_KEY = 'string-dashboard-theme';
@@ -1800,30 +1948,30 @@ def build_dashboard_html(
   let isDarkMode = document.documentElement.getAttribute('data-theme') === 'dark';
   let isPlotViewActive = false;
 
-  function readSavedTheme() {{
-    try {{
+  function readSavedTheme() {
+    try {
       const saved = localStorage.getItem(THEME_STORAGE_KEY);
       if (VALID_THEMES.has(saved)) return saved;
-    }} catch (_err) {{
+    } catch (_err) {
       // Ignore storage access errors in restricted/sandboxed contexts.
-    }}
+    }
     return 'system';
-  }}
+  }
 
-  function saveTheme(mode) {{
-    try {{
+  function saveTheme(mode) {
+    try {
       localStorage.setItem(THEME_STORAGE_KEY, mode);
-    }} catch (_err) {{
+    } catch (_err) {
       // Ignore storage access errors in restricted/sandboxed contexts.
-    }}
-  }}
+    }
+  }
 
-  function resolveEffectiveTheme(mode) {{
+  function resolveEffectiveTheme(mode) {
     if (mode === 'light' || mode === 'dark') return mode;
     return (systemThemeQuery && systemThemeQuery.matches) ? 'dark' : 'light';
-  }}
+  }
 
-  function applyTheme(mode, {{ persist = true }} = {{}}) {{
+  function applyTheme(mode, { persist = true } = {}) {
     currentThemeMode = mode;
     if (persist) saveTheme(mode);
 
@@ -1831,30 +1979,30 @@ def build_dashboard_html(
     isDarkMode = effective === 'dark';
     document.documentElement.setAttribute('data-theme', effective);
 
-    themeButtons.forEach(btn => {{
+    themeButtons.forEach(btn => {
       btn.setAttribute('aria-pressed', String(btn.dataset.theme === mode));
-    }});
+    });
 
     if (isPlotViewActive) renderBubblePlot();
     wakeGraph();
-  }}
+  }
 
-  themeButtons.forEach(btn => {{
+  themeButtons.forEach(btn => {
     btn.addEventListener('click', () => applyTheme(btn.dataset.theme));
-  }});
+  });
 
-  if (systemThemeQuery) {{
-    const handleSystemThemeChange = () => {{
-      if (currentThemeMode === 'system') {{
-        applyTheme('system', {{ persist: false }});
-      }}
-    }};
-    if (typeof systemThemeQuery.addEventListener === 'function') {{
+  if (systemThemeQuery) {
+    const handleSystemThemeChange = () => {
+      if (currentThemeMode === 'system') {
+        applyTheme('system', { persist: false });
+      }
+    };
+    if (typeof systemThemeQuery.addEventListener === 'function') {
       systemThemeQuery.addEventListener('change', handleSystemThemeChange);
-    }} else if (typeof systemThemeQuery.addListener === 'function') {{
+    } else if (typeof systemThemeQuery.addListener === 'function') {
       systemThemeQuery.addListener(handleSystemThemeChange);
-    }}
-  }}
+    }
+  }
 
   // ------------------------------------------------------------------
   // Functional Enrichment Table & Interactive Dot Plot
@@ -1870,55 +2018,55 @@ def build_dashboard_html(
   const bubbleCtx = bubbleCanvas.getContext('2d');
   const btnExportCSV = document.getElementById('btnExportCSV');
 
-  function negLog10Fdr(fdr) {{
+  function negLog10Fdr(fdr) {
     return -Math.log10(Math.max(fdr, 1e-30));
-  }}
+  }
 
-  function parseGeneList(raw) {{
+  function parseGeneList(raw) {
     return raw ? raw.split(',').map(s => s.trim().toUpperCase()).filter(Boolean) : [];
-  }}
+  }
 
   // Precompute search index, gene sets, and display metrics once at startup.
-  const enrichmentRows = appData.enrichment.map(row => {{
+  const enrichmentRows = appData.enrichment.map(row => {
     const negLog = negLog10Fdr(row.fdr);
-    return {{
+    return {
       ...row,
       _negLog: negLog,
       _barWidth: clamp(negLog * 7, 8, 100),
       _fdrText: row.fdr < 0.0001 ? row.fdr.toExponential(2) : row.fdr.toFixed(4),
-      _searchText: `${{row.description}}\\0${{row.term}}\\0${{row.inputGenes || ''}}`.toLowerCase(),
+      _searchText: `${row.description}\\0${row.term}\\0${row.inputGenes || ''}`.toLowerCase(),
       _geneSet: new Set(parseGeneList(row.inputGenes)),
-    }};
-  }});
+    };
+  });
 
-  {{
+  {
     const catFrag = document.createDocumentFragment();
-    appData.categories.forEach(cat => {{
+    appData.categories.forEach(cat => {
       const opt = document.createElement('option');
       opt.value = cat;
       opt.textContent = cat;
       catFrag.appendChild(opt);
-    }});
+    });
     enrichCategory.appendChild(catFrag);
-  }}
+  }
 
   let filteredEnrichment = enrichmentRows;
   let hoveredPathwayGenes = new Set();
   let activeEnrichRow = null;
   let selectedProteinNode = null;
 
-  function clearHoveredPathway() {{
-    if (activeEnrichRow) {{
+  function clearHoveredPathway() {
+    if (activeEnrichRow) {
       activeEnrichRow.classList.remove('highlighted-pathway');
       activeEnrichRow = null;
-    }}
-    if (hoveredPathwayGenes.size > 0) {{
+    }
+    if (hoveredPathwayGenes.size > 0) {
       hoveredPathwayGenes = new Set();
       wakeGraph();
-    }}
-  }}
+    }
+  }
 
-  function renderEnrichmentTable() {{
+  function renderEnrichmentTable() {
     const query = enrichSearch.value.trim().toLowerCase();
     const selCat = enrichCategory.value;
     const selectedUpper = selectedProteinNode ? selectedProteinNode.toUpperCase() : null;
@@ -1930,38 +2078,50 @@ def build_dashboard_html(
       (!selectedUpper || row._geneSet.has(selectedUpper))
     ));
 
-    if (filteredEnrichment.length === 0) {{
-      enrichTableBody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--text-muted);padding:2rem;">No matching functional enrichment pathways found.</td></tr>';
+    if (filteredEnrichment.length === 0) {
+      const emptyCell = createEl('td', {
+        attrs: { colspan: '4' },
+        style: { textAlign: 'center', color: 'var(--text-muted)', padding: '2rem' },
+        text: 'No matching functional enrichment pathways found.',
+      });
+      enrichTableBody.replaceChildren(createEl('tr', {}, emptyCell));
       if (isPlotViewActive) renderBubblePlot();
       return;
-    }}
+    }
 
     const visibleCount = Math.min(filteredEnrichment.length, 100);
-    const htmlParts = new Array(visibleCount);
-    for (let i = 0; i < visibleCount; i++) {{
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < visibleCount; i++) {
       const row = filteredEnrichment[i];
-      htmlParts[i] = `
-        <tr data-idx="${{i}}">
-          <td><span class="category-pill">${{escapeHtml(row.category)}}</span></td>
-          <td>
-            <strong>${{escapeHtml(row.description || row.term)}}</strong>
-            <div style="font-size:0.75rem;color:var(--text-muted);">${{escapeHtml(row.term)}}</div>
-          </td>
-          <td><strong>${{row.geneCount}}</strong></td>
-          <td>
-            <div class="fdr-bar-container">
-              <div class="fdr-bar" style="width: ${{row._barWidth}}px;"></div>
-              <span style="font-size:0.75rem;font-family:monospace;">${{row._fdrText}}</span>
-            </div>
-          </td>
-        </tr>`;
-    }}
-    enrichTableBody.innerHTML = htmlParts.join('');
+      frag.appendChild(createEl(
+        'tr',
+        { dataset: { idx: String(i) } },
+        createEl('td', {}, createEl('span', { className: 'category-pill', text: row.category })),
+        createEl(
+          'td',
+          {},
+          createEl('strong', { text: row.description || row.term }),
+          createEl('div', { style: { fontSize: '0.75rem', color: 'var(--text-muted)' }, text: row.term }),
+        ),
+        createEl('td', {}, createEl('strong', { text: row.geneCount })),
+        createEl(
+          'td',
+          {},
+          createEl(
+            'div',
+            { className: 'fdr-bar-container' },
+            createEl('div', { className: 'fdr-bar', style: { width: `${row._barWidth}px` } }),
+            createEl('span', { style: { fontSize: '0.75rem', fontFamily: 'monospace' }, text: row._fdrText }),
+          ),
+        ),
+      ));
+    }
+    enrichTableBody.replaceChildren(frag);
 
     if (isPlotViewActive) renderBubblePlot();
-  }}
+  }
 
-  enrichTableBody.addEventListener('mouseover', (e) => {{
+  enrichTableBody.addEventListener('mouseover', (e) => {
     const tr = e.target.closest('tr[data-idx]');
     if (!tr || tr === activeEnrichRow) return;
     if (activeEnrichRow) activeEnrichRow.classList.remove('highlighted-pathway');
@@ -1970,27 +2130,27 @@ def build_dashboard_html(
     const row = filteredEnrichment[Number.parseInt(tr.dataset.idx, 10)];
     hoveredPathwayGenes = row ? row._geneSet : new Set();
     wakeGraph();
-  }});
+  });
 
   enrichTableBody.addEventListener('mouseleave', clearHoveredPathway);
   enrichSearch.addEventListener('input', renderEnrichmentTable);
   enrichCategory.addEventListener('change', renderEnrichmentTable);
 
-  function setEnrichmentView(view) {{
+  function setEnrichmentView(view) {
     isPlotViewActive = view === 'plot';
     btnViewTable.classList.toggle('active', !isPlotViewActive);
     btnViewPlot.classList.toggle('active', isPlotViewActive);
     enrichTableWrapper.style.display = isPlotViewActive ? 'none' : 'block';
     enrichPlotWrapper.style.display = isPlotViewActive ? 'block' : 'none';
     if (isPlotViewActive) renderBubblePlot();
-  }}
+  }
 
   btnViewTable.addEventListener('click', () => setEnrichmentView('table'));
   btnViewPlot.addEventListener('click', () => setEnrichmentView('plot'));
 
-  function renderBubblePlot() {{
+  function renderBubblePlot() {
     if (!isPlotViewActive) return;
-    const {{ width, height, dpr }} = resizeCanvasToParent(bubbleCanvas, enrichPlotWrapper);
+    const { width, height, dpr } = resizeCanvasToParent(bubbleCanvas, enrichPlotWrapper);
     bubbleCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
     bubbleCtx.clearRect(0, 0, width, height);
 
@@ -2000,10 +2160,10 @@ def build_dashboard_html(
     const palette = isDarkMode ? CANVAS_PALETTE.dark : CANVAS_PALETTE.light;
     let maxNegLog = 4;
     let maxGenes = 1;
-    for (let i = 0; i < items.length; i++) {{
+    for (let i = 0; i < items.length; i++) {
       if (items[i]._negLog > maxNegLog) maxNegLog = items[i]._negLog;
       if (items[i].geneCount > maxGenes) maxGenes = items[i].geneCount;
-    }}
+    }
 
     const padLeft = Math.min(180, Math.max(80, Math.floor(width * 0.4)));
     const padRight = 40;
@@ -2019,14 +2179,14 @@ def build_dashboard_html(
     bubbleCtx.fillStyle = palette.text;
     bubbleCtx.font = '10px system-ui, sans-serif';
     bubbleCtx.textAlign = 'center';
-    for (let i = 0; i <= 4; i++) {{
+    for (let i = 0; i <= 4; i++) {
       const x = padLeft + (chartW / 4) * i;
       bubbleCtx.beginPath();
       bubbleCtx.moveTo(x, padTop);
       bubbleCtx.lineTo(x, height - padBottom);
       bubbleCtx.stroke();
       bubbleCtx.fillText(((maxNegLog / 4) * i).toFixed(1), x, height - padBottom + 15);
-    }}
+    }
     bubbleCtx.fillText('-log10(FDR Significance)', padLeft + chartW / 2, height - 12);
 
     bubbleCtx.font = '11px system-ui, sans-serif';
@@ -2034,7 +2194,7 @@ def build_dashboard_html(
     bubbleCtx.strokeStyle = palette.bubbleStroke;
     bubbleCtx.lineWidth = 1.5;
 
-    items.forEach((item, idx) => {{
+    items.forEach((item, idx) => {
       const y = padTop + rowStep * idx + rowStep / 2;
       const x = padLeft + (item._negLog / maxNegLog) * chartW;
       const radius = clamp((item.geneCount / maxGenes) * 16, 5, 16);
@@ -2049,13 +2209,19 @@ def build_dashboard_html(
       bubbleCtx.fillStyle = palette.bubbleFill;
       bubbleCtx.fill();
       bubbleCtx.stroke();
-    }});
-  }}
+    });
+  }
 
-  btnExportCSV.addEventListener('click', () => {{
-    const csvCell = (val) => `"${{String(val ?? '').replace(/"/g, '""')}}"`;
+  btnExportCSV.addEventListener('click', () => {
+    const csvCell = (val) => {
+      let text = String(val ?? '');
+      if (/^[\\t\\r\\n ]*[=+\\-@]/.test(text) || /^[\\t\\r]/.test(text)) {
+        text = `'${text}`;
+      }
+      return `"${text.replace(/"/g, '""')}"`;
+    };
     const lines = ['Category,Term,Description,FDR,p_value,GeneCount,InputGenes'];
-    filteredEnrichment.forEach(r => {{
+    filteredEnrichment.forEach(r => {
       lines.push([
         csvCell(r.category),
         csvCell(r.term),
@@ -2065,15 +2231,15 @@ def build_dashboard_html(
         r.geneCount,
         csvCell(r.inputGenes),
       ].join(','));
-    }});
-    const blob = new Blob([lines.join('\\n') + '\\n'], {{ type: 'text/csv;charset=utf-8' }});
+    });
+    const blob = new Blob([lines.join('\\n') + '\\n'], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = 'functional_enrichment.csv';
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }});
+  });
 
   // ------------------------------------------------------------------
   // Interactive Physics Network Graph Engine
@@ -2095,10 +2261,10 @@ def build_dashboard_html(
 
   const nodeMap = new Map();
   const numNodes = appData.proteins.length;
-  appData.proteins.forEach((p, idx) => {{
+  appData.proteins.forEach((p, idx) => {
     const theta = (idx / (numNodes || 1)) * 2 * Math.PI;
     const initialRadius = 155 + (idx % 2 === 0 ? 35 : -25);
-    nodeMap.set(p.preferredName, {{
+    nodeMap.set(p.preferredName, {
       id: p.preferredName,
       upperId: p.preferredName.toUpperCase(),
       data: p,
@@ -2108,23 +2274,23 @@ def build_dashboard_html(
       vy: 0,
       radius: 17,
       degree: 0,
-    }});
-  }});
+    });
+  });
 
   const nodes = Array.from(nodeMap.values());
   // Pre-resolve valid edges once and sort descending by score so slider filtering breaks early.
   const allEdges = [];
-  appData.edges.forEach(e => {{
+  appData.edges.forEach(e => {
     const src = nodeMap.get(e.source);
     const tgt = nodeMap.get(e.target);
-    if (src && tgt) allEdges.push({{ ...e, source: src, target: tgt }});
-  }});
+    if (src && tgt) allEdges.push({ ...e, source: src, target: tgt });
+  });
   allEdges.sort((a, b) => b.score - a.score);
 
   const chipByProtein = new Map();
-  {{
+  {
     const chipFrag = document.createDocumentFragment();
-    appData.proteins.forEach(p => {{
+    appData.proteins.forEach(p => {
       const chip = document.createElement('button');
       chip.type = 'button';
       chip.className = 'protein-chip';
@@ -2132,37 +2298,37 @@ def build_dashboard_html(
       chip.dataset.protein = p.preferredName;
       chipByProtein.set(p.preferredName, chip);
       chipFrag.appendChild(chip);
-    }});
+    });
     proteinChips.appendChild(chipFrag);
-  }}
+  }
 
-  proteinChips.addEventListener('click', (e) => {{
+  proteinChips.addEventListener('click', (e) => {
     const chip = e.target.closest('.protein-chip');
     if (!chip) return;
     const node = nodeMap.get(chip.dataset.protein);
-    if (node) {{
+    if (node) {
       selectProtein(node.id);
       showProteinModal(node.data);
-    }}
-  }});
+    }
+  });
 
   let links = [];
   let adjacencyMap = new Map();
   let egoNeighbors = new Set();
 
-  function updateEgoNeighbors() {{
+  function updateEgoNeighbors() {
     egoNeighbors = new Set();
     if (!selectedProteinNode || !egoFocusMode) return;
     egoNeighbors.add(selectedProteinNode);
     const incident = adjacencyMap.get(selectedProteinNode);
     if (!incident) return;
-    for (let i = 0; i < incident.length; i++) {{
+    for (let i = 0; i < incident.length; i++) {
       const l = incident[i];
       egoNeighbors.add(l.source.id === selectedProteinNode ? l.target.id : l.source.id);
-    }}
-  }}
+    }
+  }
 
-  function selectProtein(pname) {{
+  function selectProtein(pname) {
     const prev = selectedProteinNode;
     selectedProteinNode = (prev === pname) ? null : pname;
     if (prev) chipByProtein.get(prev)?.classList.remove('active-focus');
@@ -2170,9 +2336,9 @@ def build_dashboard_html(
     updateEgoNeighbors();
     renderEnrichmentTable();
     wakeGraph();
-  }}
+  }
 
-  function filterEdges() {{
+  function filterEdges() {
     minConfidenceScore = parseFloat(scoreSlider.value);
     scoreDisplay.textContent = minConfidenceScore.toFixed(2);
 
@@ -2180,7 +2346,7 @@ def build_dashboard_html(
     adjacencyMap = new Map();
     for (let i = 0; i < nodes.length; i++) nodes[i].degree = 0;
 
-    for (let i = 0; i < allEdges.length; i++) {{
+    for (let i = 0; i < allEdges.length; i++) {
       const link = allEdges[i];
       if (link.score < minConfidenceScore) break;
       links.push(link);
@@ -2188,90 +2354,90 @@ def build_dashboard_html(
       link.target.degree++;
 
       let srcList = adjacencyMap.get(link.source.id);
-      if (!srcList) {{ srcList = []; adjacencyMap.set(link.source.id, srcList); }}
+      if (!srcList) { srcList = []; adjacencyMap.set(link.source.id, srcList); }
       srcList.push(link);
 
-      if (link.target.id !== link.source.id) {{
+      if (link.target.id !== link.source.id) {
         let tgtList = adjacencyMap.get(link.target.id);
-        if (!tgtList) {{ tgtList = []; adjacencyMap.set(link.target.id, tgtList); }}
+        if (!tgtList) { tgtList = []; adjacencyMap.set(link.target.id, tgtList); }
         tgtList.push(link);
-      }}
-    }}
+      }
+    }
 
-    for (let i = 0; i < nodes.length; i++) {{
+    for (let i = 0; i < nodes.length; i++) {
       nodes[i].radius = clamp(14 + Math.sqrt(nodes[i].degree) * 1.8, 14, 24);
-    }}
+    }
 
     updateEgoNeighbors();
-    activeCountsDisplay.textContent = `Showing ${{links.length}} of ${{appData.edges.length}} edges`;
+    activeCountsDisplay.textContent = `Showing ${links.length} of ${appData.edges.length} edges`;
     wakeGraph();
-  }}
+  }
 
   scoreSlider.addEventListener('input', filterEdges);
 
-  function placeRing(ringNodes, radius) {{
+  function placeRing(ringNodes, radius) {
     const count = ringNodes.length;
     if (count === 0) return;
-    ringNodes.forEach((node, i) => {{
+    ringNodes.forEach((node, i) => {
       const theta = (i / count) * 2 * Math.PI;
       node.targetX = radius * Math.cos(theta);
       node.targetY = radius * Math.sin(theta);
-    }});
-  }}
+    });
+  }
 
-  function applyLayout(mode) {{
+  function applyLayout(mode) {
     currentLayout = mode;
-    if (mode === 'circular') {{
+    if (mode === 'circular') {
       placeRing(nodes, 210);
-    }} else if (mode === 'concentric') {{
+    } else if (mode === 'concentric') {
       const sorted = [...nodes].sort((a, b) => b.degree - a.degree);
       const splitIdx = Math.ceil(nodes.length * 0.35);
       placeRing(sorted.slice(0, splitIdx), 105);
       placeRing(sorted.slice(splitIdx), 225);
-    }}
+    }
     wakeGraph();
-  }}
+  }
 
   layoutSelect.addEventListener('change', (e) => applyLayout(e.target.value));
 
-  btnToggleEgo.addEventListener('click', () => {{
+  btnToggleEgo.addEventListener('click', () => {
     egoFocusMode = !egoFocusMode;
     updateEgoNeighbors();
     btnToggleEgo.classList.toggle('active', egoFocusMode);
     wakeGraph();
-  }});
+  });
 
   // Pan & Zoom
-  let transform = {{ x: 0, y: 0, scale: 1 }};
-  let graphCanvasSize = {{ width: 0, height: 0, dpr: 1 }};
+  let transform = { x: 0, y: 0, scale: 1 };
+  let graphCanvasSize = { width: 0, height: 0, dpr: 1 };
   let isPanning = false;
-  let startPan = {{ x: 0, y: 0 }};
+  let startPan = { x: 0, y: 0 };
   let draggedNode = null;
   let dragCanvasRect = null;
-  let dragStartScreen = {{ x: 0, y: 0 }};
+  let dragStartScreen = { x: 0, y: 0 };
   let didDragGraph = false;
 
-  function resizeGraphView() {{
+  function resizeGraphView() {
     graphCanvasSize = resizeCanvasToParent(canvas);
     transform.x = graphCanvasSize.width / 2;
     transform.y = graphCanvasSize.height / 2;
     wakeGraph();
-  }}
+  }
 
-  function fitGraphToView() {{
+  function fitGraphToView() {
     const rect = canvas.parentElement.getBoundingClientRect();
-    if (nodes.length === 0 || rect.width === 0 || rect.height === 0) {{
-      transform = {{ x: rect.width / 2, y: rect.height / 2, scale: 1 }};
+    if (nodes.length === 0 || rect.width === 0 || rect.height === 0) {
+      transform = { x: rect.width / 2, y: rect.height / 2, scale: 1 };
       wakeGraph();
       return;
-    }}
+    }
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    nodes.forEach(n => {{
+    nodes.forEach(n => {
       minX = Math.min(minX, n.x - n.radius - 16);
       maxX = Math.max(maxX, n.x + n.radius + 16);
       minY = Math.min(minY, n.y - n.radius - 16);
       maxY = Math.max(maxY, n.y + n.radius + 16);
-    }});
+    });
     const graphW = Math.max(maxX - minX, 100);
     const graphH = Math.max(maxY - minY, 100);
     const padding = 55;
@@ -2284,36 +2450,36 @@ def build_dashboard_html(
     transform.x = rect.width / 2 - centerX * fitScale;
     transform.y = rect.height / 2 - centerY * fitScale;
     wakeGraph();
-  }}
+  }
 
-  window.addEventListener('resize', () => {{
+  window.addEventListener('resize', () => {
     resizeGraphView();
     fitGraphToView();
     if (isPlotViewActive) renderBubblePlot();
-    if (modal.classList.contains('active') && activeResidues.length > 0) {{
+    if (modal.classList.contains('active') && activeResidues.length > 0) {
       resizeMolCanvas();
       requestMolFrame();
-    }}
-  }});
+    }
+  });
 
   btnResetView.addEventListener('click', fitGraphToView);
 
-  function simulate() {{
+  function simulate() {
     let maxDelta = 0;
-    if (currentLayout !== 'physics') {{
-      for (let i = 0; i < nodes.length; i++) {{
+    if (currentLayout !== 'physics') {
+      for (let i = 0; i < nodes.length; i++) {
         const n = nodes[i];
-        if (n !== draggedNode) {{
+        if (n !== draggedNode) {
           const dx = (n.targetX - n.x) * 0.12;
           const dy = (n.targetY - n.y) * 0.12;
           n.x += dx;
           n.y += dy;
           const delta = Math.abs(dx) + Math.abs(dy);
           if (delta > maxDelta) maxDelta = delta;
-        }}
-      }}
+        }
+      }
       return maxDelta;
-    }}
+    }
 
     const kRepel = 9500;
     const kAttract = 0.038;
@@ -2322,9 +2488,9 @@ def build_dashboard_html(
     const maxRepelDistSq = maxRepelDist * maxRepelDist;
 
     // Max minDist is 24 + 24 + 32 = 80, strictly below the 550px cutoff.
-    for (let i = 0; i < nodes.length; i++) {{
+    for (let i = 0; i < nodes.length; i++) {
       const a = nodes[i];
-      for (let j = i + 1; j < nodes.length; j++) {{
+      for (let j = i + 1; j < nodes.length; j++) {
         const b = nodes[j];
         const dx = b.x - a.x;
         if (dx >= maxRepelDist || dx <= -maxRepelDist) continue;
@@ -2341,10 +2507,10 @@ def build_dashboard_html(
         a.vy -= fy;
         b.vx += fx;
         b.vy += fy;
-      }}
-    }}
+      }
+    }
 
-    for (let i = 0; i < links.length; i++) {{
+    for (let i = 0; i < links.length; i++) {
       const l = links[i];
       const dx = l.target.x - l.source.x;
       const dy = l.target.y - l.source.y;
@@ -2357,31 +2523,31 @@ def build_dashboard_html(
       l.source.vy += fy;
       l.target.vx -= fx;
       l.target.vy -= fy;
-    }}
+    }
 
-    for (let i = 0; i < nodes.length; i++) {{
+    for (let i = 0; i < nodes.length; i++) {
       const n = nodes[i];
       n.vx -= n.x * 0.0008;
       n.vy -= n.y * 0.0008;
-      if (n !== draggedNode) {{
+      if (n !== draggedNode) {
         n.x += n.vx;
         n.y += n.vy;
         const delta = Math.abs(n.vx) + Math.abs(n.vy);
         if (delta > maxDelta) maxDelta = delta;
-      }}
+      }
       n.vx *= damping;
       n.vy *= damping;
-    }}
+    }
     return maxDelta;
-  }}
+  }
 
-  function wakeGraph() {{
-    if (graphAnimFrame === null && !document.hidden) {{
+  function wakeGraph() {
+    if (graphAnimFrame === null && !document.hidden) {
       graphAnimFrame = requestAnimationFrame(draw);
-    }}
-  }}
+    }
+  }
 
-  function draw() {{
+  function draw() {
     graphAnimFrame = null;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -2395,20 +2561,20 @@ def build_dashboard_html(
     const palette = isDarkMode ? CANVAS_PALETTE.dark : CANVAS_PALETTE.light;
     const hasMutedBatch = Boolean(selectedProteinNode && egoFocusMode);
 
-    if (hasMutedBatch) {{
+    if (hasMutedBatch) {
       ctx.beginPath();
-      for (let i = 0; i < links.length; i++) {{
+      for (let i = 0; i < links.length; i++) {
         const link = links[i];
         if (link.source.id === selectedProteinNode || link.target.id === selectedProteinNode) continue;
         ctx.moveTo(link.source.x, link.source.y);
         ctx.lineTo(link.target.x, link.target.y);
-      }}
+      }
       ctx.strokeStyle = palette.edgeMuted;
       ctx.lineWidth = 1;
       ctx.stroke();
-    }}
+    }
 
-    for (let i = 0; i < links.length; i++) {{
+    for (let i = 0; i < links.length; i++) {
       const link = links[i];
       const isIncidentToFocus = Boolean(
         selectedProteinNode && (link.source.id === selectedProteinNode || link.target.id === selectedProteinNode)
@@ -2418,22 +2584,22 @@ def build_dashboard_html(
       ctx.beginPath();
       ctx.moveTo(link.source.x, link.source.y);
       ctx.lineTo(link.target.x, link.target.y);
-      if (isIncidentToFocus) {{
+      if (isIncidentToFocus) {
         ctx.strokeStyle = '#f59e0b';
         ctx.lineWidth = Math.max(2.5, link.score * 4.5);
-      }} else {{
+      } else {
         ctx.strokeStyle = palette.edgeDefault;
         ctx.lineWidth = Math.max(1.5, link.score * 2.8);
-      }}
+      }
       ctx.stroke();
-    }}
+    }
 
     const now = Date.now() / 300.0;
     ctx.font = '700 10.5px system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
-    for (let i = 0; i < nodes.length; i++) {{
+    for (let i = 0; i < nodes.length; i++) {
       const n = nodes[i];
       const isSelected = n.id === selectedProteinNode;
       const isPathwayHovered = hoveredPathwayGenes.has(n.upperId);
@@ -2449,13 +2615,13 @@ def build_dashboard_html(
 
       const labelColor = (isEgoMember || isSelected) ? '#ffffff' : palette.nodeMutedLabel;
 
-      if (isPathwayHovered) {{
+      if (isPathwayHovered) {
         ctx.beginPath();
         const pulseR = n.radius + 6 + Math.sin(now) * 3;
         ctx.arc(n.x, n.y, pulseR, 0, Math.PI * 2);
         ctx.fillStyle = 'rgba(245, 158, 11, 0.35)';
         ctx.fill();
-      }}
+      }
 
       ctx.beginPath();
       ctx.arc(n.x, n.y, n.radius, 0, Math.PI * 2);
@@ -2467,7 +2633,7 @@ def build_dashboard_html(
 
       ctx.fillStyle = labelColor;
       ctx.fillText(n.id, n.x, n.y);
-    }}
+    }
 
     ctx.restore();
 
@@ -2478,90 +2644,90 @@ def build_dashboard_html(
       isPanning ||
       hoveredPathwayGenes.size > 0
     );
-    if (shouldContinue && !document.hidden) {{
+    if (shouldContinue && !document.hidden) {
       graphAnimFrame = requestAnimationFrame(draw);
-    }}
-  }}
+    }
+  }
 
-  function getMousePos(e, rect = canvas.getBoundingClientRect()) {{
+  function getMousePos(e, rect = canvas.getBoundingClientRect()) {
     const screenX = e.clientX - rect.left;
     const screenY = e.clientY - rect.top;
-    return {{
+    return {
       x: (screenX - transform.x) / transform.scale,
       y: (screenY - transform.y) / transform.scale,
       screenX,
       screenY,
-    }};
-  }}
+    };
+  }
 
-  function findNodeAt(pos) {{
-    for (let i = 0; i < nodes.length; i++) {{
+  function findNodeAt(pos) {
+    for (let i = 0; i < nodes.length; i++) {
       const n = nodes[i];
       const dx = n.x - pos.x;
       const dy = n.y - pos.y;
       if (dx * dx + dy * dy <= n.radius * n.radius) return n;
-    }}
+    }
     return undefined;
-  }}
+  }
 
-  canvas.addEventListener('mousedown', (e) => {{
+  canvas.addEventListener('mousedown', (e) => {
     dragCanvasRect = canvas.getBoundingClientRect();
     const pos = getMousePos(e, dragCanvasRect);
-    dragStartScreen = {{ x: e.clientX, y: e.clientY }};
+    dragStartScreen = { x: e.clientX, y: e.clientY };
     didDragGraph = false;
     draggedNode = findNodeAt(pos) || null;
-    if (!draggedNode) {{
+    if (!draggedNode) {
       isPanning = true;
-      startPan = {{ x: pos.screenX - transform.x, y: pos.screenY - transform.y }};
-    }}
+      startPan = { x: pos.screenX - transform.x, y: pos.screenY - transform.y };
+    }
     wakeGraph();
-  }});
+  });
 
-  window.addEventListener('mousemove', (e) => {{
-    if ((draggedNode || isPanning) && !didDragGraph) {{
+  window.addEventListener('mousemove', (e) => {
+    if ((draggedNode || isPanning) && !didDragGraph) {
       const moveDx = e.clientX - dragStartScreen.x;
       const moveDy = e.clientY - dragStartScreen.y;
       if (moveDx * moveDx + moveDy * moveDy > 16) didDragGraph = true;
-    }}
-    if (draggedNode) {{
+    }
+    if (draggedNode) {
       const pos = getMousePos(e, dragCanvasRect || canvas.getBoundingClientRect());
       draggedNode.x = pos.x;
       draggedNode.y = pos.y;
       draggedNode.vx = 0;
       draggedNode.vy = 0;
       wakeGraph();
-    }} else if (isPanning) {{
+    } else if (isPanning) {
       const rect = dragCanvasRect || canvas.getBoundingClientRect();
       transform.x = (e.clientX - rect.left) - startPan.x;
       transform.y = (e.clientY - rect.top) - startPan.y;
       wakeGraph();
-    }}
-  }});
+    }
+  });
 
-  window.addEventListener('mouseup', () => {{
+  window.addEventListener('mouseup', () => {
     draggedNode = null;
     isPanning = false;
     dragCanvasRect = null;
-  }});
+  });
 
-  canvas.addEventListener('wheel', (e) => {{
+  canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
     const zoomFactor = e.deltaY < 0 ? 1.1 : 0.9;
     transform.scale = clamp(transform.scale * zoomFactor, 0.25, 3.5);
     wakeGraph();
-  }}, {{ passive: false }});
+  }, { passive: false });
 
-  canvas.addEventListener('click', (e) => {{
-    if (didDragGraph) {{
+  canvas.addEventListener('click', (e) => {
+    if (didDragGraph) {
       didDragGraph = false;
       return;
-    }}
+    }
     const clicked = findNodeAt(getMousePos(e));
-    if (clicked) {{
+    if (clicked) {
       selectProtein(clicked.id);
       showProteinModal(clicked.data);
-    }}
-  }});
+    }
+  });
 
   // ------------------------------------------------------------------
   // Native HTML5 3D Macromolecular Canvas Engine
@@ -2596,97 +2762,97 @@ def build_dashboard_html(
   let sortedSpheres = [];
   let lastProjected = [];
   let lastHoveredResidue = null;
-  let molCanvasSize = {{ width: 0, height: 0, dpr: 1 }};
+  let molCanvasSize = { width: 0, height: 0, dpr: 1 };
   let rotX = 0.3;
   let rotY = 0.5;
   let molZoom = 1.0;
   let isAutoSpinning = true;
   let isMolDragging = false;
-  let lastMouseMol = {{ x: 0, y: 0 }};
+  let lastMouseMol = { x: 0, y: 0 };
   let highlightedDomainRange = null; // [start, end]
   let pinnedDomainRange = null; // [start, end]
   let activeModalTab = 'tab3D';
   let molAnimFrame = null;
   let molLoadTimer = null;
 
-  function stopMolAnimation() {{
-    if (molAnimFrame !== null) {{
+  function stopMolAnimation() {
+    if (molAnimFrame !== null) {
       cancelAnimationFrame(molAnimFrame);
       molAnimFrame = null;
-    }}
-  }}
+    }
+  }
 
-  function requestMolFrame() {{
+  function requestMolFrame() {
     if (
       molAnimFrame === null &&
       activeResidues.length > 0 &&
       activeModalTab === 'tab3D' &&
       modal.classList.contains('active') &&
       !document.hidden
-    ) {{
+    ) {
       molAnimFrame = requestAnimationFrame(render3DMolecule);
-    }}
-  }}
+    }
+  }
 
-  document.addEventListener('visibilitychange', () => {{
-    if (!document.hidden) {{
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
       wakeGraph();
       if (isAutoSpinning) requestMolFrame();
-    }}
-  }});
+    }
+  });
 
-  modalTabButtons.forEach(btn => {{
-    btn.addEventListener('click', () => {{
+  modalTabButtons.forEach(btn => {
+    btn.addEventListener('click', () => {
       activeModalTab = btn.dataset.tab;
       modalTabButtons.forEach(b => b.classList.toggle('active', b === btn));
       modalTabPanes.forEach(p => p.classList.toggle('active', p.id === activeModalTab));
-      if (activeModalTab === 'tab3D') {{
+      if (activeModalTab === 'tab3D') {
         resizeMolCanvas();
         requestMolFrame();
-      }} else {{
+      } else {
         stopMolAnimation();
-      }}
-    }});
-  }});
+      }
+    });
+  });
 
-  function resizeMolCanvas() {{
+  function resizeMolCanvas() {
     molCanvasSize = resizeCanvasToParent(mol3dCanvas);
-  }}
+  }
 
-  function getResidueColor(res, idx, colorScheme, isHighlighted) {{
+  function getResidueColor(res, idx, colorScheme, isHighlighted) {
     if (isHighlighted) return '#f59e0b';
     const [, , , plddt, resName, resNum] = res;
 
-    if (colorScheme === 'plddt') {{
+    if (colorScheme === 'plddt') {
       if (plddt >= 90) return '#0053D6';
       if (plddt >= 70) return '#65CBF3';
       if (plddt >= 50) return '#FFDB13';
       return '#FF7D45';
-    }}
-    if (colorScheme === 'spectrum') {{
+    }
+    if (colorScheme === 'spectrum') {
       const frac = activeResidues.length > 1 ? idx / (activeResidues.length - 1) : 0;
       const hue = Math.round((1 - frac) * 240);
-      return `hsl(${{hue}}, 85%, 55%)`;
-    }}
-    if (colorScheme === 'ss') {{
+      return `hsl(${hue}, 85%, 55%)`;
+    }
+    if (colorScheme === 'ss') {
       // Fixed 18-residue periodic banding heuristic (not computed DSSP assignment).
       const mod = Math.floor(resNum / 18) % 3;
       if (mod === 0) return '#ec4899';
       if (mod === 1) return '#eab308';
       return '#06b6d4';
-    }}
-    if (colorScheme === 'hydro') {{
+    }
+    if (colorScheme === 'hydro') {
       return HYDROPHOBIC_RESIDUES.has(resName) ? '#f97316' : '#38bdf8';
-    }}
+    }
     return '#3b82f6';
-  }}
+  }
 
-  function rebuildResidueColors() {{
+  function rebuildResidueColors() {
     const scheme = molColorSelect.value;
     const count = activeResidues.length;
     residueColors = new Array(count);
     residueDomainFlags = new Array(count);
-    for (let i = 0; i < count; i++) {{
+    for (let i = 0; i < count; i++) {
       const res = activeResidues[i];
       const resNum = res[5];
       const isHigh = Boolean(
@@ -2694,10 +2860,10 @@ def build_dashboard_html(
       );
       residueDomainFlags[i] = isHigh;
       residueColors[i] = getResidueColor(res, i, scheme, isHigh);
-    }}
-  }}
+    }
+  }
 
-  function getSphereSprite(color) {{
+  function getSphereSprite(color) {
     let sprite = sphereSpriteCache.get(color);
     if (sprite) return sprite;
     const size = 48;
@@ -2721,10 +2887,10 @@ def build_dashboard_html(
     sCtx.stroke();
     sphereSpriteCache.set(color, sprite);
     return sprite;
-  }}
+  }
 
-  function strokeBackbone(projected, getColor, widthScale) {{
-    for (let i = 0; i < projected.length - 1; i++) {{
+  function strokeBackbone(projected, getColor, widthScale) {
+    for (let i = 0; i < projected.length - 1; i++) {
       const p1 = projected[i];
       const p2 = projected[i + 1];
       molCtx.beginPath();
@@ -2733,10 +2899,10 @@ def build_dashboard_html(
       molCtx.strokeStyle = getColor(p1);
       molCtx.lineWidth = widthScale * p1.p * molZoom;
       molCtx.stroke();
-    }}
-  }}
+    }
+  }
 
-  function projectResidues(width, height) {{
+  function projectResidues(width, height) {
     const baseScale = Math.min(width, height) / (activeMaxDist * 2.35 || 110);
     const cosY = Math.cos(rotY), sinY = Math.sin(rotY);
     const cosX = Math.cos(rotX), sinX = Math.sin(rotX);
@@ -2744,7 +2910,7 @@ def build_dashboard_html(
     const halfH = height / 2;
     const zoomScale = baseScale * molZoom;
 
-    for (let i = 0; i < activeResidues.length; i++) {{
+    for (let i = 0; i < activeResidues.length; i++) {
       const r = activeResidues[i];
       const x1 = r[0] * cosY + r[2] * sinY;
       const z1 = -r[0] * sinY + r[2] * cosY;
@@ -2760,132 +2926,132 @@ def build_dashboard_html(
       slot.raw = r;
       slot.color = residueColors[i];
       slot.isDomainHigh = residueDomainFlags[i];
-    }}
+    }
     return projectedPool;
-  }}
+  }
 
-  function drawRibbonStyle(projected, isCartoon) {{
+  function drawRibbonStyle(projected, isCartoon) {
     molCtx.lineCap = 'round';
     molCtx.lineJoin = 'round';
     strokeBackbone(projected, () => 'rgba(15, 23, 42, 0.75)', isCartoon ? 7.5 : 5.0);
     strokeBackbone(projected, p1 => p1.color, isCartoon ? 5.5 : 3.8);
 
-    for (let i = 0; i < projected.length; i++) {{
+    for (let i = 0; i < projected.length; i++) {
       const p = projected[i];
-      if (i % 2 === 0 || p.isDomainHigh) {{
+      if (i % 2 === 0 || p.isDomainHigh) {
         molCtx.beginPath();
         molCtx.arc(p.x, p.y, (p.isDomainHigh ? 3.8 : 2.2) * p.p * molZoom, 0, Math.PI * 2);
         molCtx.fillStyle = p.isDomainHigh ? '#ffffff' : p.color;
         molCtx.fill();
-      }}
-    }}
-  }}
+      }
+    }
+  }
 
-  function drawSphereStyle(projected, style) {{
-    if (style === 'ballstick') {{
+  function drawSphereStyle(projected, style) {
+    if (style === 'ballstick') {
       strokeBackbone(projected, () => 'rgba(100, 116, 139, 0.85)', 2.4);
-    }}
+    }
 
     // Sort spheres by depth Z (painter's algorithm).
     for (let i = 0; i < projected.length; i++) sortedSpheres[i] = projected[i];
     sortedSpheres.sort((a, b) => a.z - b.z);
     const sphereRadiusBase = style === 'spacefill' ? 6.5 : 4.0;
 
-    for (let i = 0; i < sortedSpheres.length; i++) {{
+    for (let i = 0; i < sortedSpheres.length; i++) {
       const p = sortedSpheres[i];
       const r = Math.max(2.5, sphereRadiusBase * p.p * molZoom * (p.isDomainHigh ? 1.35 : 1.0));
       molCtx.drawImage(getSphereSprite(p.color), p.x - r, p.y - r, r * 2, r * 2);
-      if (p.isDomainHigh) {{
+      if (p.isDomainHigh) {
         molCtx.beginPath();
         molCtx.arc(p.x, p.y, r, 0, Math.PI * 2);
         molCtx.strokeStyle = '#ffffff';
         molCtx.lineWidth = 1.8;
         molCtx.stroke();
-      }}
-    }}
-  }}
+      }
+    }
+  }
 
-  function render3DMolecule() {{
+  function render3DMolecule() {
     molAnimFrame = null;
-    if (molCanvasSize.width === 0 || molCanvasSize.height === 0) {{
+    if (molCanvasSize.width === 0 || molCanvasSize.height === 0) {
       resizeMolCanvas();
-    }}
-    const {{ width, height, dpr }} = molCanvasSize;
+    }
+    const { width, height, dpr } = molCanvasSize;
 
     molCtx.setTransform(1, 0, 0, 1, 0, 0);
     molCtx.clearRect(0, 0, mol3dCanvas.width, mol3dCanvas.height);
 
-    if (activeResidues.length === 0) {{
+    if (activeResidues.length === 0) {
       lastProjected = [];
       return;
-    }}
+    }
 
     molCtx.save();
     molCtx.scale(dpr, dpr);
 
-    if (isAutoSpinning && !isMolDragging) {{
+    if (isAutoSpinning && !isMolDragging) {
       rotY += 0.007;
-    }}
+    }
 
     const projected = projectResidues(width, height);
     lastProjected = projected;
 
     const style = molStyleSelect.value;
-    if (style === 'ribbon' || style === 'cartoon') {{
+    if (style === 'ribbon' || style === 'cartoon') {
       drawRibbonStyle(projected, style === 'cartoon');
-    }} else if (style === 'ballstick' || style === 'spacefill') {{
+    } else if (style === 'ballstick' || style === 'spacefill') {
       drawSphereStyle(projected, style);
-    }}
+    }
 
     molCtx.restore();
 
-    if (isAutoSpinning && !isMolDragging && activeModalTab === 'tab3D' && modal.classList.contains('active') && !document.hidden) {{
+    if (isAutoSpinning && !isMolDragging && activeModalTab === 'tab3D' && modal.classList.contains('active') && !document.hidden) {
       molAnimFrame = requestAnimationFrame(render3DMolecule);
-    }}
-  }}
+    }
+  }
 
   molStyleSelect.addEventListener('change', requestMolFrame);
-  molColorSelect.addEventListener('change', () => {{
+  molColorSelect.addEventListener('change', () => {
     rebuildResidueColors();
     requestMolFrame();
-  }});
+  });
 
-  mol3dCanvas.addEventListener('mousedown', (e) => {{
+  mol3dCanvas.addEventListener('mousedown', (e) => {
     isMolDragging = true;
-    lastMouseMol = {{ x: e.clientX, y: e.clientY }};
-  }});
+    lastMouseMol = { x: e.clientX, y: e.clientY };
+  });
 
-  window.addEventListener('mousemove', (e) => {{
+  window.addEventListener('mousemove', (e) => {
     if (!isMolDragging) return;
     const dx = e.clientX - lastMouseMol.x;
     const dy = e.clientY - lastMouseMol.y;
     rotY += dx * 0.009;
     rotX += dy * 0.009;
-    lastMouseMol = {{ x: e.clientX, y: e.clientY }};
+    lastMouseMol = { x: e.clientX, y: e.clientY };
     requestMolFrame();
-  }});
+  });
 
-  window.addEventListener('mouseup', () => {{
+  window.addEventListener('mouseup', () => {
     if (!isMolDragging) return;
     isMolDragging = false;
     if (isAutoSpinning) requestMolFrame();
-  }});
+  });
 
-  mol3dCanvas.addEventListener('wheel', (e) => {{
+  mol3dCanvas.addEventListener('wheel', (e) => {
     e.preventDefault();
     const zoomFactor = e.deltaY < 0 ? 1.1 : 0.9;
     molZoom = clamp(molZoom * zoomFactor, 0.4, 4.0);
     requestMolFrame();
-  }}, {{ passive: false }});
+  }, { passive: false });
 
-  btnToggleSpin.addEventListener('click', () => {{
+  btnToggleSpin.addEventListener('click', () => {
     isAutoSpinning = !isAutoSpinning;
     btnToggleSpin.textContent = isAutoSpinning ? 'Pause Auto-Spin' : 'Resume Auto-Spin';
     if (isAutoSpinning) requestMolFrame();
     else stopMolAnimation();
-  }});
+  });
 
-  btnResetMolCamera.addEventListener('click', () => {{
+  btnResetMolCamera.addEventListener('click', () => {
     rotX = 0.3;
     rotY = 0.5;
     molZoom = 1.0;
@@ -2894,9 +3060,9 @@ def build_dashboard_html(
     domainTrackBox.querySelectorAll('.domain-segment').forEach(s => s.classList.remove('active-highlight'));
     rebuildResidueColors();
     requestMolFrame();
-  }});
+  });
 
-  mol3dCanvas.addEventListener('mousemove', (e) => {{
+  mol3dCanvas.addEventListener('mousemove', (e) => {
     if (isMolDragging || lastProjected.length === 0) return;
     const mouseX = e.offsetX;
     const mouseY = e.offsetY;
@@ -2904,38 +3070,41 @@ def build_dashboard_html(
     let nearest = null;
     let minDistSq = 196; // 14px squared
 
-    for (let i = 0; i < lastProjected.length; i++) {{
+    for (let i = 0; i < lastProjected.length; i++) {
       const proj = lastProjected[i];
       const dx = proj.x - mouseX;
       const dy = proj.y - mouseY;
       const distSq = dx * dx + dy * dy;
-      if (distSq < minDistSq) {{
+      if (distSq < minDistSq) {
         minDistSq = distSq;
         nearest = proj.raw;
-      }}
-    }}
+      }
+    }
 
-    if (nearest) {{
+    if (nearest) {
       molTooltip.style.display = 'block';
-      molTooltip.style.left = `${{mouseX + 12}}px`;
-      molTooltip.style.top = `${{mouseY + 12}}px`;
-      if (nearest !== lastHoveredResidue) {{
+      molTooltip.style.left = `${mouseX + 12}px`;
+      molTooltip.style.top = `${mouseY + 12}px`;
+      if (nearest !== lastHoveredResidue) {
         lastHoveredResidue = nearest;
-        const metricLabel = appData.structureSources[currentProtein.preferredName] === 'alphafold' ? 'pLDDT' : 'B-factor';
-        molTooltip.innerHTML = `<strong>${{escapeHtml(nearest[4])}} ${{escapeHtml(nearest[5])}}</strong> (${{escapeHtml(metricLabel)}}: ${{escapeHtml(nearest[3])}})`;
-      }}
-    }} else if (lastHoveredResidue !== null) {{
+        const metricLabel = structureSourcesMap.get(currentProtein.preferredName) === 'alphafold' ? 'pLDDT' : 'B-factor';
+        molTooltip.replaceChildren(
+          createEl('strong', { text: `${nearest[4]} ${nearest[5]}` }),
+          ` (${metricLabel}: ${nearest[3]})`,
+        );
+      }
+    } else if (lastHoveredResidue !== null) {
       lastHoveredResidue = null;
       molTooltip.style.display = 'none';
-    }}
-  }});
+    }
+  });
 
-  mol3dCanvas.addEventListener('mouseleave', () => {{
+  mol3dCanvas.addEventListener('mouseleave', () => {
     lastHoveredResidue = null;
     molTooltip.style.display = 'none';
-  }});
+  });
 
-  function loadProtein3D(protein) {{
+  function loadProtein3D(protein) {
     currentProtein = protein;
     highlightedDomainRange = null;
     pinnedDomainRange = null;
@@ -2945,13 +3114,13 @@ def build_dashboard_html(
 
     // Coordinates come exclusively from structures resolved at build time.
     // Nothing is synthesized: if no structure was retrieved we say so.
-    const source = appData.structureSources[protein.preferredName] || '';
-    activeResidues = appData.structures[protein.preferredName] || [];
+    const source = structureSourcesMap.get(protein.preferredName) || '';
+    activeResidues = structuresMap.get(protein.preferredName) || [];
     activeMaxDist = activeResidues.reduce((max, [x, y, z]) => Math.max(max, Math.hypot(x, y, z)), 0);
-    projectedPool = activeResidues.map(() => ({{ x: 0, y: 0, z: 0, p: 1, raw: null, color: '', isDomainHigh: false }}));
+    projectedPool = activeResidues.map(() => ({ x: 0, y: 0, z: 0, p: 1, raw: null, color: '', isDomainHigh: false }));
     sortedSpheres = new Array(activeResidues.length);
 
-    if (activeResidues.length > 0) {{
+    if (activeResidues.length > 0) {
       mol3dCanvas.style.display = 'block';
       molEmptyState.style.display = 'none';
       const isAlphaFold = source === 'alphafold';
@@ -2959,199 +3128,293 @@ def build_dashboard_html(
       molColorSelect.querySelector('option[value="plddt"]').disabled = !isAlphaFold;
       if (!isAlphaFold && molColorSelect.value === 'plddt') molColorSelect.value = 'spectrum';
       structureSourceNote.textContent = isAlphaFold
-        ? `Structure: AlphaFold DB predicted model for ${{protein.uniprotId}} (${{activeResidues.length}} residues, colours show pLDDT confidence).`
-        : `Structure: RCSB PDB experimental entry ${{protein.pdbId}} (${{activeResidues.length}} residues).`;
+        ? `Structure: AlphaFold DB predicted model for ${protein.uniprotId} (${activeResidues.length} residues, colours show pLDDT confidence).`
+        : `Structure: RCSB PDB experimental entry ${protein.pdbId} (${activeResidues.length} residues).`;
       rebuildResidueColors();
-    }} else {{
+    } else {
       mol3dCanvas.style.display = 'none';
       plddtLegend.style.display = 'none';
       structureSourceNote.textContent = '';
-      molEmptyState.innerHTML = `
-        <strong>No structure available for ${{escapeHtml(protein.preferredName)}}</strong>
-        <span>No AlphaFold or RCSB PDB coordinates could be retrieved for this protein,
-        so no model is displayed.</span>
-      `;
+      molEmptyState.replaceChildren(
+        createEl('strong', { text: `No structure available for ${protein.preferredName}` }),
+        createEl('span', {
+          text: 'No AlphaFold or RCSB PDB coordinates could be retrieved for this protein, so no model is displayed.',
+        }),
+      );
       molEmptyState.style.display = 'flex';
-    }}
+    }
 
     renderDomainTrack(protein);
     stopMolAnimation();
-    if (activeResidues.length > 0) {{
+    if (activeResidues.length > 0) {
       resizeMolCanvas();
       render3DMolecule();
-    }}
-  }}
+    }
+  }
 
-  function buildDomainTrackBody(protein, metaIds) {{
+  function buildDomainMetaIds(protein) {
+    return createEl(
+      'span',
+      {},
+      'UniProt: ',
+      createEl('code', { text: protein.uniprotId || '\\u2014' }),
+      ' | PDB: ',
+      createEl('code', { text: protein.pdbId || '\\u2014' }),
+    );
+  }
+
+  function buildDomainTrackBody(protein) {
     const seqLen = protein.seqLength;
     const domainList = protein.domainList;
-    if (!seqLen || domainList.length === 0) {{
-      return `<div style="font-size:0.8rem;color:var(--text-muted);padding:0.5rem 0;">
-          No UniProt domain annotation was resolved for ${{escapeHtml(protein.preferredName)}}.
-        </div>
-        <div style="font-size:0.75rem;color:var(--text-secondary);">${{metaIds}}</div>`;
-    }}
-    const segmentsHtml = domainList.map(d => {{
+    const metaNode = buildDomainMetaIds(protein);
+    if (!seqLen || domainList.length === 0) {
+      return [
+        createEl('div', {
+          style: { fontSize: '0.8rem', color: 'var(--text-muted)', padding: '0.5rem 0' },
+          text: `No UniProt domain annotation was resolved for ${protein.preferredName}.`,
+        }),
+        createEl('div', { style: { fontSize: '0.75rem', color: 'var(--text-secondary)' } }, metaNode),
+      ];
+    }
+    const trackBar = createEl('div', { className: 'domain-track-bar', id: 'domainTrackBar' });
+    domainList.forEach(d => {
       const leftPct = ((d.start - 1) / seqLen) * 100;
       const widthPct = Math.max(3, ((d.end - d.start + 1) / seqLen) * 100);
-      return `
-        <div class="domain-segment" data-start="${{d.start}}" data-end="${{d.end}}"
-             style="left:${{leftPct}}%;width:${{widthPct}}%;background:${{d.color}};"
-             title="${{escapeHtml(d.name)}} (${{d.start}}-${{d.end}})">
-          ${{escapeHtml(d.name)}}
-        </div>`;
-    }}).join('');
-    return `<div class="domain-track-bar" id="domainTrackBar">${{segmentsHtml}}</div>
-      <div style="font-size:0.75rem;color:var(--text-secondary);display:flex;justify-content:space-between;align-items:center;">
-        <span>Domains from UniProt. Click or hover domain chips to highlight on the 3D structure.</span>
-        <span>${{metaIds}}</span>
-      </div>`;
-  }}
+      trackBar.appendChild(createEl('div', {
+        className: 'domain-segment',
+        dataset: { start: String(d.start), end: String(d.end) },
+        style: { left: `${leftPct}%`, width: `${widthPct}%`, backgroundColor: d.color },
+        title: `${d.name} (${d.start}-${d.end})`,
+        text: d.name,
+      }));
+    });
+    return [
+      trackBar,
+      createEl(
+        'div',
+        {
+          style: {
+            fontSize: '0.75rem',
+            color: 'var(--text-secondary)',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+          },
+        },
+        createEl('span', { text: 'Domains from UniProt. Click or hover domain chips to highlight on the 3D structure.' }),
+        metaNode,
+      ),
+    ];
+  }
 
-  function renderDomainTrack(protein) {{
+  function renderDomainTrack(protein) {
     const seqLen = protein.seqLength;
     const hasDomains = Boolean(seqLen && protein.domainList.length > 0);
-    const lengthLabel = seqLen ? `Sequence Length: ${{seqLen}} aa` : 'Sequence length unavailable';
-    const metaIds = `UniProt: <code>${{escapeHtml(protein.uniprotId || '—')}}</code> | PDB: <code>${{escapeHtml(protein.pdbId || '—')}}</code>`;
+    const lengthLabel = seqLen ? `Sequence Length: ${seqLen} aa` : 'Sequence length unavailable';
 
-    domainTrackBox.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.85rem;">
-        <strong>Protein Architecture & Functional Domains</strong>
-        <span style="font-size:0.75rem;color:var(--text-muted);">${{lengthLabel}}</span>
-      </div>
-      ${{buildDomainTrackBody(protein, metaIds)}}
-    `;
+    const header = createEl(
+      'div',
+      { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.85rem' } },
+      createEl('strong', { text: 'Protein Architecture & Functional Domains' }),
+      createEl('span', { style: { fontSize: '0.75rem', color: 'var(--text-muted)' }, text: lengthLabel }),
+    );
+    domainTrackBox.replaceChildren(header, ...buildDomainTrackBody(protein));
     if (!hasDomains) return;
 
     const parseRange = (seg) => [Number.parseInt(seg.dataset.start, 10), Number.parseInt(seg.dataset.end, 10)];
     const sameRange = (a, b) => Boolean(a && b && a[0] === b[0] && a[1] === b[1]);
     const segments = Array.from(domainTrackBox.querySelectorAll('.domain-segment'));
-    const syncSegmentHighlights = () => {{
-      segments.forEach(s => {{
+    const syncSegmentHighlights = () => {
+      segments.forEach(s => {
         s.classList.toggle('active-highlight', sameRange(parseRange(s), highlightedDomainRange));
-      }});
-    }};
-    segments.forEach(seg => {{
-      seg.addEventListener('mouseenter', () => {{
+      });
+    };
+    segments.forEach(seg => {
+      seg.addEventListener('mouseenter', () => {
         highlightedDomainRange = parseRange(seg);
         syncSegmentHighlights();
         rebuildResidueColors();
         requestMolFrame();
-      }});
+      });
 
-      seg.addEventListener('mouseleave', () => {{
+      seg.addEventListener('mouseleave', () => {
         highlightedDomainRange = pinnedDomainRange;
         syncSegmentHighlights();
         rebuildResidueColors();
         requestMolFrame();
-      }});
+      });
 
-      seg.addEventListener('click', () => {{
+      seg.addEventListener('click', () => {
         const range = parseRange(seg);
         pinnedDomainRange = sameRange(pinnedDomainRange, range) ? null : range;
         highlightedDomainRange = pinnedDomainRange;
         syncSegmentHighlights();
         rebuildResidueColors();
         requestMolFrame();
-      }});
-    }});
-  }}
+      });
+    });
+  }
 
-  function renderEvidenceTab(protein) {{
+  function renderEvidenceTab(protein) {
     const partnerEdges = adjacencyMap.get(protein.preferredName) || [];
-    const edgeParts = [
-      `<div style="display:flex;justify-content:space-between;align-items:center;">
-        <strong>Direct STRING Interacting Partners (${{partnerEdges.length}})</strong>
-        <span class="category-pill">${{escapeHtml(protein.preferredName)}} Ego-Network</span>
-      </div>`,
-    ];
+    const header = createEl(
+      'div',
+      { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
+      createEl('strong', { text: `Direct STRING Interacting Partners (${partnerEdges.length})` }),
+      createEl('span', { className: 'category-pill', text: `${protein.preferredName} Ego-Network` }),
+    );
 
-    if (partnerEdges.length === 0) {{
-      edgeParts.push('<p style="color:var(--text-muted);font-size:0.85rem;">No direct interactions meeting current score threshold.</p>');
-    }} else {{
-      edgeParts.push(
-        '<div style="max-height:260px;overflow-y:auto;border:1px solid var(--border-color);border-radius:0.375rem;padding:0.5rem;display:flex;flex-direction:column;gap:0.5rem;">'
+    if (partnerEdges.length === 0) {
+      evidenceBox.replaceChildren(
+        header,
+        createEl('p', {
+          style: { color: 'var(--text-muted)', fontSize: '0.85rem' },
+          text: 'No direct interactions meeting current score threshold.',
+        }),
       );
-      partnerEdges.forEach(e => {{
-        const neighbor = (e.source.id === protein.preferredName) ? e.target.id : e.source.id;
-        edgeParts.push(`
-          <div style="display:flex;justify-content:space-between;align-items:center;padding:0.4rem 0.6rem;background:var(--bg-secondary);border-radius:0.375rem;font-size:0.85rem;">
-            <strong>${{escapeHtml(neighbor)}}</strong>
-            <div style="display:flex;gap:0.6rem;font-family:monospace;font-size:0.75rem;align-items:center;">
-              <span title="Combined STRING Confidence Score" style="color:var(--accent-blue);font-weight:700;">Score: ${{e.score.toFixed(3)}}</span>
-              <span title="Experimental Evidence" style="color:var(--text-muted);">Exp: ${{e.escore.toFixed(2)}}</span>
-              <span title="Curated Database Evidence" style="color:var(--text-muted);">DB: ${{e.dscore.toFixed(2)}}</span>
-              <span title="Text Mining Evidence" style="color:var(--text-muted);">Text: ${{e.tscore.toFixed(2)}}</span>
-            </div>
-          </div>
-        `);
-      }});
-      edgeParts.push('</div>');
-    }}
-    evidenceBox.innerHTML = edgeParts.join('');
-  }}
+      return;
+    }
 
-  function renderInfoTab(protein) {{
-    const encStringId = escapeHtml(encodeURIComponent(protein.stringId));
-    const encPrefName = escapeHtml(encodeURIComponent(protein.preferredName));
-    const rcsbReq = escapeHtml(encodeURIComponent(JSON.stringify({{
-      query: {{ type: 'terminal', service: 'text', parameters: {{ value: protein.preferredName }} }},
-      return_type: 'entry'
-    }})));
-    infoBox.innerHTML = `
-      <p><strong>STRING Protein ID:</strong> <code>${{escapeHtml(protein.stringId)}}</code></p>
-      <p style="margin-top:0.35rem;"><strong>Query Item:</strong> ${{escapeHtml(protein.queryItem)}}</p>
-      <div style="margin-top:0.75rem;">
-        <strong>Functional Description & Molecular Role:</strong>
-        <p style="margin-top:0.35rem;line-height:1.6;color:var(--text-secondary);">
-          ${{escapeHtml(protein.annotation || 'No detailed functional annotation provided.')}}
-        </p>
-      </div>
-      <div style="margin-top:1.25rem;">
-        <strong>External Bioinformatic Resources:</strong>
-        <div style="display:flex;gap:0.75rem;margin-top:0.5rem;flex-wrap:wrap;">
-          <a href="https://string-db.org/network/${{encStringId}}" target="_blank" rel="noopener noreferrer" class="btn-export" style="text-decoration:none;font-size:0.8rem;">STRING DB &rarr;</a>
-          <a href="https://www.uniprot.org/uniprotkb?query=${{encPrefName}}" target="_blank" rel="noopener noreferrer" class="btn-export" style="text-decoration:none;font-size:0.8rem;">UniProt &rarr;</a>
-          <a href="https://alphafold.ebi.ac.uk/search/text/${{encPrefName}}" target="_blank" rel="noopener noreferrer" class="btn-export" style="text-decoration:none;font-size:0.8rem;">AlphaFold DB &rarr;</a>
-          <a href="https://www.rcsb.org/search?request=${{rcsbReq}}" target="_blank" rel="noopener noreferrer" class="btn-export" style="text-decoration:none;font-size:0.8rem;">RCSB PDB &rarr;</a>
-        </div>
-      </div>
-    `;
-  }}
+    const listEl = createEl('div', {
+      style: {
+        maxHeight: '260px',
+        overflowY: 'auto',
+        border: '1px solid var(--border-color)',
+        borderRadius: '0.375rem',
+        padding: '0.5rem',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '0.5rem',
+      },
+    });
+    partnerEdges.forEach(e => {
+      const neighbor = (e.source.id === protein.preferredName) ? e.target.id : e.source.id;
+      listEl.appendChild(createEl(
+        'div',
+        {
+          style: {
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            padding: '0.4rem 0.6rem',
+            background: 'var(--bg-secondary)',
+            borderRadius: '0.375rem',
+            fontSize: '0.85rem',
+          },
+        },
+        createEl('strong', { text: neighbor }),
+        createEl(
+          'div',
+          {
+            style: {
+              display: 'flex',
+              gap: '0.6rem',
+              fontFamily: 'monospace',
+              fontSize: '0.75rem',
+              alignItems: 'center',
+            },
+          },
+          createEl('span', {
+            title: 'Combined STRING Confidence Score',
+            style: { color: 'var(--accent-blue)', fontWeight: '700' },
+            text: `Score: ${e.score.toFixed(3)}`,
+          }),
+          createEl('span', {
+            title: 'Experimental Evidence',
+            style: { color: 'var(--text-muted)' },
+            text: `Exp: ${e.escore.toFixed(2)}`,
+          }),
+          createEl('span', {
+            title: 'Curated Database Evidence',
+            style: { color: 'var(--text-muted)' },
+            text: `DB: ${e.dscore.toFixed(2)}`,
+          }),
+          createEl('span', {
+            title: 'Text Mining Evidence',
+            style: { color: 'var(--text-muted)' },
+            text: `Text: ${e.tscore.toFixed(2)}`,
+          }),
+        ),
+      ));
+    });
+    evidenceBox.replaceChildren(header, listEl);
+  }
 
-  function showProteinModal(protein) {{
-    const taxonLabel = protein.taxonName || (protein.ncbiTaxonId ? `Taxon ${{protein.ncbiTaxonId}}` : '');
-    modalTitle.textContent = taxonLabel ? `${{protein.preferredName}} (${{taxonLabel}})` : protein.preferredName;
+  function renderInfoTab(protein) {
+    const encStringId = encodeURIComponent(protein.stringId);
+    const encPrefName = encodeURIComponent(protein.preferredName);
+    const rcsbReq = encodeURIComponent(JSON.stringify({
+      query: { type: 'terminal', service: 'text', parameters: { value: protein.preferredName } },
+      return_type: 'entry',
+    }));
+    const makeResourceLink = (href, label) => createEl('a', {
+      className: 'btn-export',
+      style: { textDecoration: 'none', fontSize: '0.8rem' },
+      attrs: { href, target: '_blank', rel: 'noopener noreferrer' },
+      text: `${label} \\u2192`,
+    });
+
+    infoBox.replaceChildren(
+      createEl('p', {}, createEl('strong', { text: 'STRING Protein ID:' }), ' ', createEl('code', { text: protein.stringId })),
+      createEl('p', { style: { marginTop: '0.35rem' } }, createEl('strong', { text: 'Query Item:' }), ` ${protein.queryItem}`),
+      createEl(
+        'div',
+        { style: { marginTop: '0.75rem' } },
+        createEl('strong', { text: 'Functional Description & Molecular Role:' }),
+        createEl('p', {
+          style: { marginTop: '0.35rem', lineHeight: '1.6', color: 'var(--text-secondary)' },
+          text: protein.annotation || 'No detailed functional annotation provided.',
+        }),
+      ),
+      createEl(
+        'div',
+        { style: { marginTop: '1.25rem' } },
+        createEl('strong', { text: 'External Bioinformatic Resources:' }),
+        createEl(
+          'div',
+          { style: { display: 'flex', gap: '0.75rem', marginTop: '0.5rem', flexWrap: 'wrap' } },
+          makeResourceLink(`https://string-db.org/network/${encStringId}`, 'STRING DB'),
+          makeResourceLink(`https://www.uniprot.org/uniprotkb?query=${encPrefName}`, 'UniProt'),
+          makeResourceLink(`https://alphafold.ebi.ac.uk/search/text/${encPrefName}`, 'AlphaFold DB'),
+          makeResourceLink(`https://www.rcsb.org/search?request=${rcsbReq}`, 'RCSB PDB'),
+        ),
+      ),
+    );
+  }
+
+  function showProteinModal(protein) {
+    const taxonLabel = protein.taxonName || (protein.ncbiTaxonId ? `Taxon ${protein.ncbiTaxonId}` : '');
+    modalTitle.textContent = taxonLabel ? `${protein.preferredName} (${taxonLabel})` : protein.preferredName;
     modal.classList.add('active');
 
     if (molLoadTimer !== null) clearTimeout(molLoadTimer);
-    molLoadTimer = setTimeout(() => {{
+    molLoadTimer = setTimeout(() => {
       molLoadTimer = null;
       loadProtein3D(protein);
-    }}, 20);
+    }, 20);
 
     renderEvidenceTab(protein);
     renderInfoTab(protein);
-  }}
+  }
 
-  function hideProteinModal() {{
+  function hideProteinModal() {
     modal.classList.remove('active');
-    if (molLoadTimer !== null) {{
+    if (molLoadTimer !== null) {
       clearTimeout(molLoadTimer);
       molLoadTimer = null;
-    }}
+    }
     stopMolAnimation();
-  }}
+  }
 
   closeModal.addEventListener('click', hideProteinModal);
-  modal.addEventListener('click', (e) => {{
+  modal.addEventListener('click', (e) => {
     if (e.target === modal) hideProteinModal();
-  }});
-  document.addEventListener('keydown', (e) => {{
+  });
+  document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && modal.classList.contains('active')) hideProteinModal();
-  }});
+  });
 
-  applyTheme(readSavedTheme(), {{ persist: false }});
+  applyTheme(readSavedTheme(), { persist: false });
   resizeGraphView();
   filterEdges();
   fitGraphToView();

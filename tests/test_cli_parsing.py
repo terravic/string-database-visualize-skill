@@ -4,23 +4,44 @@ These tests exercise the real parser and resolver imported from the skill; no
 network access and no fixtures on disk are required.
 """
 
+import email.utils
+import gzip
 import http.client
 import io
+import logging
 import os
 import sys
 import tempfile
 import tomllib
 import unittest
+import urllib.error
+import urllib.request
 import zlib
+from datetime import datetime, timedelta, timezone
+
+from polite_http.http_client import HttpError
 
 from harness import REPO_ROOT, run_cli
 from string_cli import (
+    _RedactingFormatter,
+    _STRING_HTTPS_OPENER,
+    _SafeStringRedirectHandler,
+    _decode_http_text,
     _handle_valuesranks_success,
+    _parse_finite_float,
+    _parse_retry_after,
+    _read_bounded,
+    _read_error_summary_body,
+    _redact_secrets,
     _require_json_record_list,
+    _sanitize_url_for_log,
+    _validate_string_https_url,
+    _wait_poll_backoff,
     api_guard,
     build_parser,
     emit,
     fetch_absolute_text,
+    handle_api_error,
     require_api_key,
     resolve_identifiers,
     summarize_network_records,
@@ -383,6 +404,14 @@ class TestCLIErrorPaths(unittest.TestCase):
             "https://:@string-db.org/api/tsv/version",
             "https://string-db.org:abc/api/tsv/version",
             "https://string-db.org:99999/api/tsv/version",
+            "https://string-db.org:0/api/tsv/version",
+            "https://string-db.org:8443/api/tsv/version",
+            "https://169.254.169.254\\.string-db.org/latest/meta-data/",
+            "https://evil.example\\.string-db.org/payload",
+            "https://.string-db.org/api/tsv/version",
+            "https://evil.com%2f.string-db.org/api/tsv/version",
+            "https://string-db.org.../api/tsv/version",
+            "https://string-db.org./api/tsv/version",
         ]
         for url in bad_urls:
             with self.subTest(url=url), self.assertRaises(ValueError):
@@ -390,6 +419,157 @@ class TestCLIErrorPaths(unittest.TestCase):
         for bad_timeout in (0, -1.0, float("nan"), float("inf")):
             with self.subTest(timeout=bad_timeout), self.assertRaises(ValueError):
                 fetch_absolute_text("https://string-db.org/api/tsv/version", timeout=bad_timeout)
+
+        # Normalized URL reconstruction preserves valid host/port and strips fragments.
+        self.assertEqual(
+            _validate_string_https_url("https://VERSION-12-0.STRING-DB.ORG:443/api/tsv/dl?id=1#frag"),
+            (
+                "https://version-12-0.string-db.org:443/",
+                "https://version-12-0.string-db.org:443/api/tsv/dl?id=1",
+            ),
+        )
+        # Strictly HTTPS-only opener with redirect re-validation against string-db.org.
+        self.assertEqual(sorted(_STRING_HTTPS_OPENER.handle_open.keys()), ["https"])
+        handler = _SafeStringRedirectHandler()
+        orig_req = urllib.request.Request("https://version-12-0.string-db.org/api/tsv/download")
+        for target in (
+            "file:///etc/passwd",
+            "http://version-12-0.string-db.org/api/tsv/download",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254\\.string-db.org/latest/meta-data/",
+            "https://version-12-0.string-db.org:8443/api/tsv/download",
+            "https://evil.example/payload",
+        ):
+            with self.subTest(redirect=target), self.assertRaises(urllib.error.URLError):
+                handler.redirect_request(orig_req, None, 302, "Found", {}, target)
+
+        # Allowed redirect must strip Proxy-Authorization, Authorization, and Cookie headers.
+        authed_req = urllib.request.Request(
+            "https://string-db.org/api/tsv/download",
+            headers={
+                "Proxy-authorization": "Basic cHJveHk6c2VjcmV0",
+                "Authorization": "Bearer secret-token",
+                "Cookie": "session=secret-cookie",
+                "User-Agent": "science-skills",
+            },
+        )
+        authed_req.add_unredirected_header("Authorization", "Bearer unredirected-secret")
+        redirected = handler.redirect_request(
+            authed_req, None, 302, "Found", {}, "https://version-12-0.string-db.org/api/tsv/download"
+        )
+        self.assertIsNotNone(redirected)
+        for hdr_dict in (redirected.headers, redirected.unredirected_hdrs):
+            lowered = {k.lower() for k in hdr_dict}
+            self.assertNotIn("proxy-authorization", lowered)
+            self.assertNotIn("authorization", lowered)
+            self.assertNotIn("cookie", lowered)
+        self.assertEqual(redirected.headers.get("User-agent"), "science-skills")
+
+    def test_api_key_and_userinfo_are_redacted_in_error_logs_and_formatter(self):
+        secret = "SUPER_SECRET_KEY_98765"
+        leaky_url = (
+            f"https://string-db.org/api/json/valuesranks_enrichment_status"
+            f"?job_id=job42&api_key={secret}&caller_identity=science-skills"
+        )
+        self.assertNotIn(secret, _redact_secrets(leaky_url))
+        self.assertIn("api_key=<REDACTED>", _redact_secrets(leaky_url))
+
+        # Cover userinfo, semicolon, bare form, percent-encoded, JSON, and delimiter-bearing secrets.
+        samples = [
+            f"https://alice:{secret}@string-db.org/api/tsv/version",
+            f"https://string-db.org/api;api_key={secret};x=1",
+            f"api_key={secret}&job_id=1",
+            f"https://string-db.org/api?next=x%3Fapi_key%3D{secret}%26y=1",
+            f'{{"api_key": "{secret}", "status": "error"}}',
+            f"https://string-db.org/api?api_key=part'quote{secret}&job_id=1",
+        ]
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertNotIn(secret, _redact_secrets(sample))
+
+        # Rejected URL with userinfo + query string never echoes raw credentials in ValueError.
+        with self.assertRaises(ValueError) as val_ctx:
+            _validate_string_https_url(f"https://alice:{secret}@string-db.org/api/dl?api_key={secret}#frag")
+        self.assertNotIn(secret, str(val_ctx.exception))
+        self.assertEqual(
+            _sanitize_url_for_log(f"https://alice:{secret}@string-db.org/api/dl?api_key={secret}#frag"),
+            "https://<REDACTED>@string-db.org/api/dl",
+        )
+
+        # Central _RedactingFormatter redacts third-party root logger records (e.g. polite_http).
+        formatter = _RedactingFormatter("%(levelname)s:%(message)s")
+        record = logging.LogRecord(
+            "root", logging.INFO, __file__, 1, "HttpClient: backpressure from %s", (leaky_url,), None
+        )
+        formatted = formatter.format(record)
+        self.assertNotIn(secret, formatted)
+        self.assertIn("api_key=<REDACTED>", formatted)
+
+        exc = HttpError(f"HTTP Error 503 while fetching {leaky_url}", status_code=503, url=leaky_url)
+        with self.assertLogs("string_cli", level="ERROR") as captured:
+            with self.assertRaises(SystemExit) as ctx:
+                handle_api_error(exc)
+        self.assertEqual(ctx.exception.code, 1)
+        joined_logs = "\n".join(captured.output)
+        self.assertNotIn(secret, joined_logs)
+        self.assertIn("api_key=<REDACTED>", joined_logs)
+
+    def test_decode_http_text_double_gzip_unknown_charset_and_size_bounds(self):
+        raw_text = "category\tterm\nKEGG\thsa04115\n"
+        raw_bytes = raw_text.encode("utf-8")
+        once_gz = gzip.compress(raw_bytes)
+        twice_gz = gzip.compress(once_gz)
+
+        self.assertEqual(_decode_http_text(raw_bytes, None, "utf-8"), raw_text)
+        self.assertEqual(_decode_http_text(once_gz, "gzip", "utf-8"), raw_text)
+        self.assertEqual(_decode_http_text(twice_gz, "gzip", "utf-8"), raw_text)
+        self.assertEqual(_decode_http_text(b"", "gzip", "utf-8"), "")
+        self.assertEqual(_decode_http_text(raw_bytes, None, "bogus-nonexistent-charset"), raw_text)
+
+        # Bounded read and decompression reject oversized payloads fail-closed.
+        with self.assertRaises(ValueError):
+            _read_bounded(io.BytesIO(b"A" * 20), 10)
+        bomb = gzip.compress(b"A" * 2048)
+        with self.assertRaises(ValueError):
+            _decode_http_text(bomb, "gzip", "utf-8", max_bytes=128)
+
+        # Truncated gzip error body is safely decompressed without leaking raw gzip bytes to HttpError.
+        trunc_gz = gzip.compress(b"Service temporarily unavailable: overloaded " * 20)[:48]
+        err = urllib.error.HTTPError(
+            "https://string-db.org/api/tsv/dl",
+            503,
+            "Service Unavailable",
+            {"Content-Encoding": "gzip"},
+            io.BytesIO(trunc_gz),
+        )
+        snippet = _read_error_summary_body(err)
+        self.assertFalse(snippet.startswith(b"\x1f\x8b"))
+        http_err = HttpError("HTTP Error 503", status_code=503, body=snippet, url="https://string-db.org/api/tsv/dl")
+        self.assertIn("503", str(http_err))
+
+    def test_parse_retry_after_delta_seconds_and_http_date(self):
+        self.assertIsNone(_parse_retry_after(None))
+        self.assertIsNone(_parse_retry_after("not-a-date-or-number"))
+        self.assertIsNone(_parse_retry_after("NaN"))
+        self.assertEqual(_parse_retry_after("12.5"), 12.5)
+        self.assertEqual(_parse_retry_after("-5"), 0.0)
+
+        future = datetime.now(timezone.utc) + timedelta(seconds=30)
+        future_delay = _parse_retry_after(email.utils.format_datetime(future, usegmt=True))
+        self.assertIsNotNone(future_delay)
+        self.assertGreater(future_delay, 20.0)
+        self.assertLessEqual(future_delay, 35.0)
+
+        past = datetime.now(timezone.utc) - timedelta(seconds=60)
+        self.assertEqual(_parse_retry_after(email.utils.format_datetime(past, usegmt=True)), 0.0)
+
+    def test_wait_poll_backoff_formats_self_contained_messages(self):
+        with self.assertLogs("string_cli", level="WARNING") as captured:
+            next_interval = _wait_poll_backoff(
+                3.0, 0.0, logging.WARNING, "Transient failure %d/%d (%s); retrying", 1, 5, "boom"
+            )
+        self.assertAlmostEqual(next_interval, 4.5)
+        self.assertIn("Transient failure 1/5 (boom); retrying in 0.0s", "\n".join(captured.output))
 
     def test_invalid_utf8_and_oversized_csv_field_input_files_exit_cleanly(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -431,10 +611,13 @@ class TestCLIErrorPaths(unittest.TestCase):
             {"stringId_A": "B", "stringId_B": "C", "score": float("nan")},
             {"stringId_A": "C", "stringId_B": "D", "score": float("inf")},
             {"stringId_A": "D", "stringId_B": "E", "score": True},
+            {"stringId_A": "E", "stringId_B": "F", "score": 10**400},
         ])
-        self.assertEqual(stats_json["nodes"], 5)
-        self.assertEqual(stats_json["edges"], 4)
+        self.assertEqual(stats_json["nodes"], 6)
+        self.assertEqual(stats_json["edges"], 5)
         self.assertAlmostEqual(stats_json["average_score"], 0.8)
+        self.assertIsNone(_parse_finite_float(10**400))
+        self.assertIsNone(_parse_finite_float(-(10**400)))
 
         stats_tsv = summarize_network_rows(
             ["stringId_A", "stringId_B", "score"],

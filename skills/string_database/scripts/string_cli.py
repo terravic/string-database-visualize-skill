@@ -21,21 +21,27 @@ Adheres to Science Skill standards:
 import argparse
 import contextlib
 import csv
+import email.utils
+import gzip
 import heapq
 import http.client
+import io
 import json
 import logging
 import math
 import operator
 import os
+import re
 import sys
 import time
+import urllib.error
+import urllib.request
 import zlib
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, TypeVar
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 
-from polite_http.http_client import HttpClient, HttpError
+from polite_http.http_client import HttpClient, HttpError, RETRYABLE_STATUS_CODES
 
 # API Configuration
 STRING_BASE_URL = "https://string-db.org/api/"
@@ -49,7 +55,7 @@ EXIT_USAGE = 2
 
 LOGGER = logging.getLogger("string_cli")
 _LOG_FORMAT = "%(asctime)s %(levelname)-8s %(name)s: %(message)s"
-_TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+_ENRICHMENT_SUMMARY_LIMIT = 5
 _TABULAR_FORMATS = ("tsv", "json")
 _NETWORK_TYPES = ("functional", "physical")
 _POLL_INITIAL_INTERVAL = 3.0
@@ -101,6 +107,44 @@ _VALID_LOG_LEVELS: Dict[str, int] = {
     "ERROR": logging.ERROR,
 }
 
+_URL_USERINFO_RE = re.compile(r"(://)[^\s/]+@")
+_JSON_API_KEY_RE = re.compile(r'(["\']api_key["\']\s*:\s*["\'])[^"\']*(["\'])', re.IGNORECASE)
+_PCT_API_KEY_RE = re.compile(r"(api_key%3[dD])(?:(?!%26)[^\s&;])+", re.IGNORECASE)
+_API_KEY_PARAM_RE = re.compile(r"((?:^|[?&;\s])api_key=)[^&\s;]+", re.IGNORECASE)
+_VALID_HOSTNAME_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
+_SENSITIVE_REDIRECT_HEADERS = frozenset({"proxy-authorization", "authorization", "cookie"})
+_MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
+_MAX_ERROR_BODY_BYTES = 16 * 1024
+
+
+def _redact_secrets(text: str) -> str:
+    """Mask URL userinfo and ``api_key`` values before logging URLs, errors, or bodies."""
+    redacted = _URL_USERINFO_RE.sub(r"\1<REDACTED>@", text)
+    redacted = _JSON_API_KEY_RE.sub(r"\1<REDACTED>\2", redacted)
+    redacted = _PCT_API_KEY_RE.sub(r"\1<REDACTED>", redacted)
+    return _API_KEY_PARAM_RE.sub(r"\1<REDACTED>", redacted)
+
+
+def _sanitize_url_for_log(url: str) -> str:
+    """Return a diagnostic URL summary omitting userinfo, query string, and fragment."""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return "<malformed url>"
+    netloc = parsed.netloc
+    if "@" in netloc:
+        netloc = "<REDACTED>@" + netloc.rsplit("@", 1)[1]
+    return _redact_secrets(urlunsplit((parsed.scheme, netloc, parsed.path, "", "")))
+
+
+class _RedactingFormatter(logging.Formatter):
+    """Log formatter that centrally redacts secrets across all loggers (including third-party clients)."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return _redact_secrets(super().format(record))
+
 
 def _configure_stdio() -> None:
     """Reconfigure stdout/stderr for UTF-8 with replacement so narrow consoles never crash."""
@@ -128,6 +172,9 @@ def configure_logging(verbosity: str = "INFO") -> None:
         stream=sys.stderr,
         force=True,
     )
+    redacting_formatter = _RedactingFormatter(_LOG_FORMAT)
+    for handler in logging.getLogger().handlers:
+        handler.setFormatter(redacting_formatter)
     if level is None:
         LOGGER.error(
             "Invalid log level %r (from --log-level or STRING_CLI_LOG_LEVEL); expected one of: %s",
@@ -252,17 +299,20 @@ def _select_identifier_column(header_cols: Sequence[str]) -> int:
 def _read_identifier_file(filepath: str) -> List[str]:
     """Read protein identifiers from a line- or tab-delimited file."""
     values: List[str] = []
-    first_payload_line = True
-    id_col = 0
     with _input_file_guard(filepath, "Identifier file"):
-        for _, fields in _iter_tsv_rows(filepath):
-            first_field = fields[0].strip()
-            if first_payload_line:
-                first_payload_line = False
-                if first_field in STRING_TSV_HEADERS:
-                    id_col = _select_identifier_column([col.strip() for col in fields])
-                    LOGGER.debug("Skipping header row in %s: %s (using col %d)", filepath, first_field, id_col)
-                    continue
+        rows = _iter_tsv_rows(filepath)
+        first = next(rows, None)
+        if first is None:
+            return values
+        _, first_fields = first
+        first_field = first_fields[0].strip()
+        id_col = 0
+        if first_field in STRING_TSV_HEADERS:
+            id_col = _select_identifier_column([col.strip() for col in first_fields])
+            LOGGER.debug("Skipping header row in %s: %s (using col %d)", filepath, first_field, id_col)
+        elif first_field:
+            values.append(first_field)
+        for _, fields in rows:
             value = fields[id_col].strip() if len(fields) > id_col else ""
             if value:
                 values.append(value)
@@ -378,13 +428,14 @@ def handle_api_error(
     """Diagnostic error handler with actionable guidance."""
     status = getattr(exc, "status_code", None)
     url = getattr(exc, "url", None)
-    msg = str(exc)
+    msg = _redact_secrets(str(exc))
     if status is not None:
-        LOGGER.error("STRING API request failed (HTTP %s) for %s: %s", status, url or "<unknown url>", msg)
+        safe_url = _redact_secrets(url) if url else "<unknown url>"
+        LOGGER.error("STRING API request failed (HTTP %s) for %s: %s", status, safe_url, msg)
     else:
         LOGGER.error("STRING API request failed: %s", msg)
 
-    if status in _TRANSIENT_HTTP_STATUSES:
+    if status in RETRYABLE_STATUS_CODES:
         LOGGER.error("The STRING service reported a transient error; retry the command shortly.")
         sys.exit(EXIT_ERROR)
     if status not in (400, 404) and "not found" not in msg.lower():
@@ -421,7 +472,8 @@ def api_guard(
         handle_api_error(exc, identifiers=identifiers, species=species)
     except ValueError as exc:
         LOGGER.error(
-            "Could not parse the STRING response (possible API schema change): %s", exc
+            "Could not parse the STRING response (possible API schema change): %s",
+            _redact_secrets(str(exc)),
         )
         sys.exit(EXIT_ERROR)
     except OSError as exc:
@@ -451,15 +503,21 @@ def _col_value(cols: Sequence[str], idx: Optional[int], default: str = "") -> st
     return cols[idx] if idx is not None and len(cols) > idx else default
 
 
-def _parse_finite_fdr(raw: Any) -> float:
-    """Extract a finite FDR float from a raw TSV cell or JSON value, defaulting to 1.0."""
-    if isinstance(raw, bool):
-        return 1.0
+def _parse_finite_float(raw: Any) -> Optional[float]:
+    """Convert ``raw`` to a finite float, returning ``None`` for invalid, bool, or non-finite inputs."""
+    if raw is None or isinstance(raw, bool):
+        return None
     try:
         val = float(raw)
-    except (TypeError, ValueError):
-        return 1.0
-    return val if math.isfinite(val) else 1.0
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _parse_finite_fdr(raw: Any) -> float:
+    """Extract a finite FDR float from a raw TSV cell or JSON value, defaulting to 1.0."""
+    val = _parse_finite_float(raw)
+    return 1.0 if val is None else val
 
 
 def _validate_enrichment_filters(fdr: Optional[float], limit: Optional[int]) -> None:
@@ -574,13 +632,8 @@ def _summarize_network(entries: Iterable[Tuple[Any, Any, Any]]) -> Dict[str, Any
             nodes.add(id_a)
         if id_b is not None:
             nodes.add(id_b)
-        if raw_score is None or isinstance(raw_score, bool):
-            continue
-        try:
-            score_val = float(raw_score)
-        except (TypeError, ValueError):
-            continue
-        if not math.isfinite(score_val):
+        score_val = _parse_finite_float(raw_score)
+        if score_val is None:
             continue
         score_sum += score_val
         score_count += 1
@@ -683,14 +736,14 @@ def _emit_enrichment_summary(entries: Sequence[Tuple[str, str, str, str]]) -> No
 def _summarize_enrichment_tsv_rows(
     header_cols: Sequence[str], rows: Sequence[str]
 ) -> List[Tuple[str, str, str, str]]:
-    """Build top-5 ``(category, term, fdr_text, description)`` rows from enrichment TSV lines."""
+    """Build top-N ``(category, term, fdr_text, description)`` rows from enrichment TSV lines."""
     columns = _col_map(header_cols)
     cat_idx = columns.get("category")
     term_idx = columns.get("term")
     desc_idx = columns.get("description")
     fdr_idx = columns.get("fdr")
     entries: List[Tuple[str, str, str, str]] = []
-    for row in rows[:5]:
+    for row in rows[:_ENRICHMENT_SUMMARY_LIMIT]:
         cols = row.split("\t")
         fdr_val = _parse_finite_fdr(_col_value(cols, fdr_idx)) if fdr_idx is not None else 1.0
         entries.append((
@@ -698,6 +751,25 @@ def _summarize_enrichment_tsv_rows(
             _col_value(cols, term_idx, "N/A"),
             f"{fdr_val:.2e}",
             _col_value(cols, desc_idx, "N/A"),
+        ))
+    return entries
+
+
+def _summarize_enrichment_records(
+    records: Sequence[Dict[str, Any]],
+) -> List[Tuple[str, str, str, str]]:
+    """Build top-N ``(category, term, fdr_text, description)`` rows from enrichment JSON records."""
+    entries: List[Tuple[str, str, str, str]] = []
+    for record in records[:_ENRICHMENT_SUMMARY_LIMIT]:
+        cat = record.get("category")
+        term = record.get("term")
+        desc = record.get("description")
+        fdr_val = _parse_finite_fdr(record.get("fdr", 1.0))
+        entries.append((
+            str(cat) if cat is not None else "N/A",
+            str(term) if term is not None else "N/A",
+            f"{fdr_val:.2e}",
+            str(desc) if desc is not None else "N/A",
         ))
     return entries
 
@@ -861,15 +933,7 @@ def cmd_enrichment(args: argparse.Namespace) -> None:
             )
             _write_json(args.output, records)
             if args.summary:
-                _emit_enrichment_summary([
-                    (
-                        str(record["category"]) if record.get("category") is not None else "N/A",
-                        str(record["term"]) if record.get("term") is not None else "N/A",
-                        f"{_parse_finite_fdr(record.get('fdr', 1.0)):.2e}",
-                        str(record["description"]) if record.get("description") is not None else "N/A",
-                    )
-                    for record in records[:5]
-                ])
+                _emit_enrichment_summary(_summarize_enrichment_records(records))
             emit(f"Saved {len(records)} enrichment terms to: {args.output}")
             return
 
@@ -956,19 +1020,14 @@ def cmd_image(args: argparse.Namespace) -> None:
         emit(f"Saved network image ({args.format}) to: {args.output} ({len(data_bytes)} bytes)")
 
 
-def fetch_absolute_text(url: str, *, timeout: float = 60.0) -> str:
-    """Fetch an absolute HTTPS URL hosted on ``string-db.org`` (or a subdomain).
-
-    ``HttpClient`` rejects URLs that do not match its ``base_url``, but the
-    Values/Ranks status record hands back a fully qualified ``download_url`` on a
-    version-pinned host (e.g. ``https://version-12-0.string-db.org/api/tsv/...``).
-    A throw-away client scoped to that host preserves polite rate limiting and
-    retry behaviour instead of dropping down to a raw urllib call.
-    """
-    if not _is_finite_number(timeout) or timeout <= 0:
-        raise ValueError(f"Invalid positive finite timeout required, got {timeout!r}")
-    parsed = urlsplit(url)
-    host = (parsed.hostname or "").rstrip(".").lower()
+def _validate_string_https_url(url: str) -> Tuple[str, str]:
+    """Validate an absolute HTTPS URL on ``string-db.org`` and return ``(base_url, full_url)``."""
+    safe_diag_url = _sanitize_url_for_log(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError as exc:
+        raise ValueError(f"Refusing malformed URL: {safe_diag_url}") from exc
+    host = (parsed.hostname or "").lower()
     if (
         parsed.scheme != "https"
         or not host
@@ -976,17 +1035,208 @@ def fetch_absolute_text(url: str, *, timeout: float = 60.0) -> str:
         or parsed.password is not None
         or "@" in parsed.netloc
     ):
-        raise ValueError(f"Refusing to fetch non-HTTPS or malformed URL: {url}")
-    # Accessing parsed.port validates port syntax and range (0-65535), raising ValueError if invalid.
-    _ = parsed.port
+        raise ValueError(f"Refusing to fetch non-HTTPS or malformed URL: {safe_diag_url}")
+    if len(host) > 253 or not _VALID_HOSTNAME_RE.fullmatch(host):
+        raise ValueError(f"Refusing malformed host in URL: {safe_diag_url}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Refusing invalid port in URL: {safe_diag_url}") from exc
+    if port not in (None, 443):
+        raise ValueError(f"Refusing non-HTTPS port in URL: {safe_diag_url}")
     if host != "string-db.org" and not host.endswith(".string-db.org"):
-        raise ValueError(f"Refusing to fetch URL outside string-db.org: {url}")
-    base_url = f"{parsed.scheme}://{parsed.netloc}/"
-    client = get_http_client(base_url=base_url, max_retries=2, timeout=float(timeout))
-    full_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path or '/'}"
-    if parsed.query:
-        full_url = f"{full_url}?{parsed.query}"
-    return client.fetch_text(full_url, method="GET")
+        raise ValueError(f"Refusing to fetch URL outside string-db.org: {safe_diag_url}")
+    safe_netloc = host if port is None else f"{host}:{port}"
+    base_url = urlunsplit(("https", safe_netloc, "/", "", ""))
+    full_url = urlunsplit(("https", safe_netloc, parsed.path or "/", parsed.query, ""))
+    return base_url, full_url
+
+
+class _HttpsOnlyProxyHandler(urllib.request.ProxyHandler):
+    """Apply environment HTTPS proxy settings without registering non-HTTPS schemes."""
+
+    def __init__(self) -> None:
+        super().__init__(proxies={})
+
+    def https_open(self, req: urllib.request.Request):
+        proxy = urllib.request.getproxies().get("https")
+        if not proxy:
+            return None
+        return self.proxy_open(req, proxy, "https")
+
+
+class _SafeStringRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validate every HTTP redirect target against the HTTPS/string-db.org allowlist."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urljoin(req.full_url, newurl)
+        try:
+            _, safe_url = _validate_string_https_url(resolved)
+        except ValueError as exc:
+            raise urllib.error.URLError(f"Refusing redirect: {exc}") from exc
+        new_req = super().redirect_request(req, fp, code, msg, headers, safe_url)
+        if new_req is not None:
+            for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                for key in [k for k in hdr_dict if k.lower() in _SENSITIVE_REDIRECT_HEADERS]:
+                    del hdr_dict[key]
+        return new_req
+
+
+def _build_string_https_opener() -> urllib.request.OpenerDirector:
+    """Build an HTTPS-only opener that re-validates redirects against string-db.org."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        _HttpsOnlyProxyHandler(),
+        urllib.request.HTTPSHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        _SafeStringRedirectHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+_STRING_HTTPS_OPENER = _build_string_https_opener()
+
+
+def _read_bounded(stream: Any, max_bytes: int) -> bytes:
+    """Read at most ``max_bytes`` from ``stream``, failing closed with ``ValueError`` if exceeded."""
+    data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"HTTP response exceeded maximum allowed size of {max_bytes} bytes")
+    return data
+
+
+def _bounded_gzip_decompress(data: bytes, max_bytes: int) -> bytes:
+    """Decompress a gzip payload with an upper bound on decompressed size."""
+    with gzip.GzipFile(fileobj=io.BytesIO(data)) as gz:
+        out = gz.read(max_bytes + 1)
+    if len(out) > max_bytes:
+        raise ValueError(f"Decompressed payload exceeded maximum allowed size of {max_bytes} bytes")
+    return out
+
+
+def _decode_http_text(
+    payload: bytes,
+    content_encoding: Optional[str],
+    charset: Optional[str],
+    *,
+    max_bytes: int = _MAX_DOWNLOAD_BYTES,
+) -> str:
+    """Decompress HTTP transport and payload gzip layers (bounded) and decode to text."""
+    encoding = (content_encoding or "").strip().lower()
+    if payload and encoding in ("gzip", "x-gzip"):
+        payload = _bounded_gzip_decompress(payload, max_bytes)
+    if payload.startswith(b"\x1f\x8b"):
+        payload = _bounded_gzip_decompress(payload, max_bytes)
+    target_charset = charset or "utf-8"
+    try:
+        return payload.decode(target_charset)
+    except LookupError:
+        return payload.decode("utf-8")
+
+
+def _read_error_summary_body(exc: urllib.error.HTTPError) -> bytes:
+    """Bounded-read a small error snippet (safely decompressing gzip) and always close ``exc``."""
+    try:
+        raw = exc.read(_MAX_ERROR_BODY_BYTES)
+    except (OSError, http.client.HTTPException):
+        return b""
+    finally:
+        exc.close()
+    if not raw:
+        return b""
+    encoding = (exc.headers.get("Content-Encoding") or "").strip().lower() if exc.headers else ""
+    if encoding in ("gzip", "x-gzip") or raw.startswith(b"\x1f\x8b"):
+        try:
+            raw = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw, _MAX_ERROR_BODY_BYTES)
+        except zlib.error:
+            return b""
+    # Never pass gzip magic bytes to HttpError._summarize_body (which calls unbounded gzip.decompress).
+    if raw.startswith(b"\x1f\x8b"):
+        return b""
+    return raw
+
+
+def _parse_retry_after(raw: Optional[str]) -> Optional[float]:
+    """Parse an HTTP ``Retry-After`` header (delta-seconds or RFC 7231 HTTP-date)."""
+    if raw is None:
+        return None
+    delta = _parse_finite_float(raw)
+    if delta is not None:
+        return max(0.0, delta)
+    try:
+        retry_dt = email.utils.parsedate_to_datetime(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if retry_dt is None:
+        return None
+    if retry_dt.tzinfo is None:
+        retry_dt = retry_dt.replace(tzinfo=timezone.utc)
+    return max(0.0, (retry_dt - datetime.now(timezone.utc)).total_seconds())
+
+
+def fetch_absolute_text(url: str, *, timeout: float = 60.0) -> str:
+    """Fetch an absolute HTTPS URL hosted on ``string-db.org`` (or a subdomain).
+
+    Values/Ranks status records hand back a fully qualified ``download_url`` on a
+    version-pinned host (e.g. ``https://version-12-0.string-db.org/api/tsv/...``).
+    Uses a rate-limited ``HttpClient`` for polite pacing together with an
+    HTTPS-only opener that re-validates every HTTP redirect against the
+    ``string-db.org`` allowlist.
+    """
+    if not _is_finite_number(timeout) or timeout <= 0:
+        raise ValueError(f"Invalid positive finite timeout required, got {timeout!r}")
+    base_url, full_url = _validate_string_https_url(url)
+    safe_log_url = _sanitize_url_for_log(full_url)
+    client = get_http_client(base_url=base_url)
+    max_retries = 2
+    next_min_sleep = 0.0
+
+    for attempt in range(max_retries + 1):
+        client.wait(min_sleep=next_min_sleep)
+        req = urllib.request.Request(
+            full_url,
+            headers={"User-Agent": CALLER_IDENTITY, "Accept-Encoding": "gzip"},
+            method="GET",
+        )
+        try:
+            with _STRING_HTTPS_OPENER.open(req, timeout=float(timeout)) as resp:
+                payload = _read_bounded(resp, _MAX_DOWNLOAD_BYTES)
+                return _decode_http_text(
+                    payload,
+                    resp.headers.get("Content-Encoding"),
+                    resp.headers.get_content_charset(),
+                    max_bytes=_MAX_DOWNLOAD_BYTES,
+                )
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            retry_after_raw = exc.headers.get("Retry-After") if exc.headers else None
+            if status in RETRYABLE_STATUS_CODES and attempt < max_retries:
+                exc.close()
+                retry_after = _parse_retry_after(retry_after_raw)
+                delay = max(3.0 * (2**attempt), retry_after or 0.0)
+                next_min_sleep = min(delay, 60.0)
+                continue
+            error_body = _read_error_summary_body(exc)
+            raise HttpError(
+                f"HTTP Error {status} while fetching {safe_log_url}",
+                status_code=status,
+                body=error_body,
+                url=safe_log_url,
+            ) from exc
+        except (urllib.error.URLError, http.client.HTTPException, EOFError, zlib.error, OSError) as exc:
+            if isinstance(exc, urllib.error.URLError) and isinstance(exc.__cause__, ValueError):
+                raise exc.__cause__
+            if attempt < max_retries:
+                next_min_sleep = 3.0 * (2**attempt)
+                continue
+            raise HttpError(
+                f"Network error fetching {safe_log_url}: {_redact_secrets(str(exc))}",
+                url=safe_log_url,
+            ) from exc
+
+    raise AssertionError("unreachable")
 
 
 def first_record(data: Any) -> Dict[str, Any]:
@@ -1125,16 +1375,35 @@ def _is_fatal_client_error(exc: Exception) -> bool:
     return isinstance(status_code, int) and 400 <= status_code < 500 and status_code != 429
 
 
-def _poll_valuesranks_status(client: HttpClient, query_path: str, args: argparse.Namespace) -> None:
+def _wait_poll_backoff(
+    sleep_interval: float, remaining: float, level: int, msg: str, *args: Any
+) -> float:
+    """Log ``msg % args`` with the computed backoff delay, sleep up to ``remaining`` seconds, and advance backoff."""
+    sleep_for = min(sleep_interval, remaining)
+    if LOGGER.isEnabledFor(level):
+        detail = msg % args if args else msg
+        LOGGER.log(level, "%s in %.1fs", detail, sleep_for)
+    time.sleep(sleep_for)
+    return min(sleep_interval * _POLL_BACKOFF_FACTOR, _POLL_MAX_INTERVAL)
+
+
+def _poll_valuesranks_status(
+    client: HttpClient,
+    query_path: str,
+    *,
+    job_id: str,
+    output_path: str,
+    timeout: float,
+) -> None:
     """Poll Values/Ranks job status with exponential backoff until terminal state or timeout."""
-    deadline = time.monotonic() + args.timeout
+    deadline = time.monotonic() + timeout
     sleep_interval = _POLL_INITIAL_INTERVAL
     consecutive_errors = 0
 
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            LOGGER.error("Job %s exceeded timeout of %ss.", args.job_id, args.timeout)
+            LOGGER.error("Job %s exceeded timeout of %ss.", job_id, timeout)
             sys.exit(EXIT_ERROR)
 
         try:
@@ -1147,44 +1416,50 @@ def _poll_valuesranks_status(client: HttpClient, query_path: str, args: argparse
                 handle_api_error(exc)
             consecutive_errors += 1
             remaining = deadline - time.monotonic()
+            safe_exc = _redact_secrets(str(exc))
             if consecutive_errors >= _POLL_MAX_CONSECUTIVE_ERRORS or remaining <= 0:
                 LOGGER.error(
-                    "Giving up after %d consecutive polling failure(s): %s", consecutive_errors, exc
+                    "Giving up after %d consecutive polling failure(s): %s",
+                    consecutive_errors,
+                    safe_exc,
                 )
                 handle_api_error(exc)
-            sleep_for = min(sleep_interval, remaining)
-            LOGGER.warning(
-                "Transient polling failure %d/%d (%s); retrying in %.1fs",
+            sleep_interval = _wait_poll_backoff(
+                sleep_interval,
+                remaining,
+                logging.WARNING,
+                "Transient polling failure %d/%d (%s); retrying",
                 consecutive_errors,
                 _POLL_MAX_CONSECUTIVE_ERRORS,
-                exc,
-                sleep_for,
+                safe_exc,
             )
-            time.sleep(sleep_for)
-            sleep_interval = min(sleep_interval * _POLL_BACKOFF_FACTOR, _POLL_MAX_INTERVAL)
             continue
 
         status_norm = str(status_val or "").strip().lower()
         if status_norm == _JOB_STATUS_SUCCESS:
-            _handle_valuesranks_success(record, args.output, deadline - time.monotonic())
+            _handle_valuesranks_success(record, output_path, deadline - time.monotonic())
             return
 
         if status_norm in _JOB_STATUS_ERRORS:
             LOGGER.error(
                 "Job failed with status '%s': %s", status_val, record.get("message") or raw_text
             )
-            with api_guard(output=args.output):
-                write_text(args.output, raw_text)
+            with api_guard(output=output_path):
+                write_text(output_path, raw_text)
             sys.exit(EXIT_ERROR)
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            LOGGER.error("Job status '%s' exceeded timeout of %ss.", status_val, args.timeout)
+            LOGGER.error("Job status '%s' exceeded timeout of %ss.", status_val, timeout)
             sys.exit(EXIT_ERROR)
-        sleep_for = min(sleep_interval, remaining)
-        LOGGER.debug("Job %s status=%s; polling again in %.1fs", args.job_id, status_val, sleep_for)
-        time.sleep(sleep_for)
-        sleep_interval = min(sleep_interval * _POLL_BACKOFF_FACTOR, _POLL_MAX_INTERVAL)
+        sleep_interval = _wait_poll_backoff(
+            sleep_interval,
+            remaining,
+            logging.DEBUG,
+            "Job %s status=%s; polling again",
+            job_id,
+            status_val,
+        )
 
 
 def cmd_valuesranks_status(args: argparse.Namespace) -> None:
@@ -1217,7 +1492,9 @@ def cmd_valuesranks_status(args: argparse.Namespace) -> None:
         emit(f"Job status: {status_val}. Saved status to: {args.output}")
         return
 
-    _poll_valuesranks_status(client, query_path, args)
+    _poll_valuesranks_status(
+        client, query_path, job_id=args.job_id, output_path=args.output, timeout=args.timeout
+    )
 
 
 def cmd_dashboard(args: argparse.Namespace) -> None:
@@ -1313,23 +1590,15 @@ def _non_empty_str(raw: str) -> str:
     return raw
 
 
+_POSITIVE_SPECIES_B = _int_range(min_val=1, name="species_b")
+
+
 def _taxon_id_list(raw: str) -> str:
     """Validate one or more comma-separated positive NCBI Taxon IDs."""
     parts = [part.strip() for part in raw.split(",")]
-    if not parts or any(not part for part in parts):
+    if any(not part for part in parts):
         raise argparse.ArgumentTypeError(f"species_b must be positive integer taxon ID(s), got {raw!r}")
-    normalized: List[str] = []
-    for part in parts:
-        try:
-            val = int(part)
-        except ValueError as exc:
-            raise argparse.ArgumentTypeError(
-                f"species_b must be positive integer taxon ID(s), got {raw!r}"
-            ) from exc
-        if val < 1:
-            raise argparse.ArgumentTypeError(f"species_b taxon IDs must be >= 1, got {val}")
-        normalized.append(str(val))
-    return ",".join(normalized)
+    return ",".join(str(_POSITIVE_SPECIES_B(part)) for part in parts)
 
 
 def _log_level_arg(raw: str) -> str:

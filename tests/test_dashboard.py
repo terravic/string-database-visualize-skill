@@ -6,6 +6,7 @@ generated structures, and an embedded payload that matches its source files.
 """
 
 from html.parser import HTMLParser
+import gzip
 import json
 import os
 import re
@@ -15,10 +16,16 @@ import urllib.error
 import urllib.request
 
 from dashboard_builder import (
+    _DashboardTemplateContext,
     _HTTPS_OPENER,
     _HttpsOnlyProxyHandler,
     _SafeRedirectHandler,
+    _decompress_response_bytes,
     _http_get,
+    _render_dashboard_template,
+    _safe_finite_float,
+    _safe_int,
+    _validate_https_url,
     build_dashboard_html,
     parse_pdb_ca_atoms,
     parse_ppi_stats,
@@ -29,7 +36,10 @@ from dashboard_builder import (
 from harness import REPO_ROOT, live_string, live_uniprot, run_cli
 
 SEED_GENES = ["TP53", "MDM2", "CDKN1A", "RB1", "ATM"]
-APP_DATA_RE = re.compile(r"const appData = (\{.*?\});\n", re.S)
+APP_DATA_RE = re.compile(
+    r'<script id="appDataJson" type="application/json">(\{.*?\})</script>',
+    re.S,
+)
 
 # A minimal, syntactically real PDB fragment used to test the parser itself.
 PDB_FRAGMENT = "\n".join([
@@ -232,11 +242,75 @@ class TestOfflineDashboard(unittest.TestCase):
         # Payload still decodes identically back to the original title
         app = extract_app_data(html)
         self.assertEqual(app["title"], malicious_title)
-        # Modal JS escapes Ego-Network pill, tooltip, and external links
-        self.assertIn("${escapeHtml(protein.preferredName)} Ego-Network", html)
-        self.assertIn("${escapeHtml(nearest[4])}", html)
-        self.assertIn('rel="noopener noreferrer"', html)
+        # Safe-by-construction DOM updates: zero innerHTML sinks, Map lookups for structures,
+        # safe link attributes, and spreadsheet formula neutralization on CSV export.
+        self.assertNotIn(".innerHTML", html)
+        self.assertIn("JSON.parse(document.getElementById('appDataJson').textContent)", html)
+        self.assertIn("const structuresMap = new Map(Object.entries(appData.structures || {}));", html)
+        self.assertIn("const structureSourcesMap = new Map(Object.entries(appData.structureSources || {}));", html)
+        self.assertIn("`${protein.preferredName} Ego-Network`", html)
+        self.assertIn("`${nearest[4]} ${nearest[5]}`", html)
+        self.assertIn("rel: 'noopener noreferrer'", html)
         self.assertIn("functional_enrichment.csv", html)
+        self.assertIn(r"/^[\t\r\n ]*[=+\-@]/.test(text)", html)
+        self.assertIn('id="valPval" data-significance="significant"', html)
+        self.assertNotIn('id="valPval" style=', html)
+
+    def test_template_single_pass_rendering_and_no_unexpanded_tokens(self):
+        tricky_title = "__APP_DATA_JSON__ __EDGES_COUNT__ \\1"
+        tricky_ppi = self._write_text(
+            "tricky_ppi.tsv",
+            "number_of_nodes\tnumber_of_edges\taverage_node_degree\texpected_number_of_edges\tp_value\n"
+            "2\t__DASHBOARD_TITLE__\t1.0\t0.3\t0.01\n",
+        )
+        html_doc = self.build(map_file=self.map_file, ppi_file=tricky_ppi, title=tricky_title)
+        self.assertIn(f"<title>{tricky_title}</title>", html_doc)
+        self.assertIn(f"<h1>{tricky_title}</h1>", html_doc)
+        self.assertIn('<div class="metric-value" id="valEdges">__DASHBOARD_TITLE__</div>', html_doc)
+        app = extract_app_data(html_doc)
+        self.assertEqual(app["title"], tricky_title)
+        self.assertEqual(app["ppi"]["edges"], "__DASHBOARD_TITLE__")
+
+        # Standard render must leave zero unexpanded __TOKEN__ placeholders anywhere.
+        clean_html = self.build(map_file=self.map_file, network_file=self.net_file, ppi_file=self.ppi_file)
+        self.assertEqual(re.findall(r"__[A-Z][A-Z0-9_]*__", clean_html), [])
+
+        # Invalid significance state is rejected fail-closed by the template renderer.
+        with self.assertRaises(ValueError):
+            _render_dashboard_template(_DashboardTemplateContext(
+                title="Test",
+                nodes_count=1,
+                species_label="Homo sapiens",
+                edges_count=0,
+                expected_edges=0,
+                avg_degree=0,
+                ppi_significance="red; background:url(javascript:alert(1))",
+                ppi_pval="0.01",
+                ppi_subtext="sub",
+                enrichment_count=0,
+                enrichment_subtext="sub",
+                app_data={},
+            ))
+
+    def test_overflow_integers_do_not_crash_numeric_parsers(self):
+        huge = 10**400
+        self.assertEqual(_safe_finite_float(huge, 0.5), 0.5)
+        self.assertEqual(_safe_finite_float(-huge, 0.5), 0.5)
+        self.assertEqual(_safe_int(float("inf"), 7), 7)
+        huge_net = self._write_json("huge_net.json", [{
+            "stringId_A": "A",
+            "stringId_B": "B",
+            "preferredName_A": "GENE_A",
+            "preferredName_B": "GENE_B",
+            "score": huge,
+            "escore": 0.25,
+            "dscore": 0.0,
+            "tscore": 0.0,
+            "ascore": 0.0,
+        }])
+        app = extract_app_data(self.build(map_file=self.map_file, network_file=huge_net))
+        self.assertEqual(app["edges"][0]["score"], 0.0)
+        self.assertEqual(app["edges"][0]["escore"], 0.25)
 
     def test_json_input_parity_with_tsv(self):
         map_json = self._write_json("map.json", [
@@ -382,20 +456,26 @@ class TestOfflineDashboard(unittest.TestCase):
         html = self.build(map_file=mouse_map, ppi_file=nonsig_ppi, enrichment_file=enr_file)
         self.assertIn("Mus musculus (NCBI: 10090)", html)
         self.assertNotIn("Homo sapiens (NCBI: 9606)", html)
+        self.assertIn('data-significance="not-significant"', html)
         self.assertIn("Not statistically significant (p &gt; 0.05)", html)
         self.assertNotIn("Significant network connectivity", html)
         self.assertIn("Max FDR: 0.4200", html)
         self.assertNotIn("FDR &le; 0.05", html)
 
+        sig_html = self.build(map_file=self.map_file, ppi_file=self.ppi_file)
+        self.assertIn('data-significance="significant"', sig_html)
+
         # Unspecified species and missing PPI/enrichment
         minimal = self.build(network_file=self.net_file)
         self.assertIn("Species unspecified", minimal)
+        self.assertIn('data-significance="unknown"', minimal)
         self.assertIn("PPI enrichment not provided", minimal)
         self.assertIn("No enrichment terms loaded", minimal)
 
     def test_http_get_blocks_file_ssrf_redirects_and_bad_timeouts(self):
         secret_file = self._write_text("secret.txt", "TOP_SECRET_LOCAL_DATA")
-        # file://, plaintext http://, unapproved hosts, embedded credentials, and bad ports must return None
+        # file://, plaintext http://, unapproved hosts, embedded credentials, malformed DNS hosts,
+        # and non-443/bad ports must return None
         for url in (
             f"file://{secret_file}",
             "http://rest.uniprot.org/uniprotkb/P04637",
@@ -406,11 +486,23 @@ class TestOfflineDashboard(unittest.TestCase):
             "https://:@rest.uniprot.org/uniprotkb/P04637",
             "https://rest.uniprot.org:abc/uniprotkb/P04637",
             "https://rest.uniprot.org:99999/uniprotkb/P04637",
+            "https://rest.uniprot.org:8443/uniprotkb/P04637",
+            "https://rest.uniprot.org:0/uniprotkb/P04637",
+            "https://169.254.169.254\\.uniprot.org/latest/meta-data/",
+            "https://.uniprot.org/uniprotkb/P04637",
+            "https://evil.com%2f.uniprot.org/uniprotkb/P04637",
+            "https://rest.uniprot.org.../uniprotkb/P04637",
+            "https://rest.uniprot.org./uniprotkb/P04637",
         ):
             with self.subTest(url=url):
                 self.assertIsNone(_http_get(url, timeout=1.0))
 
-        # Redirect handler must refuse redirects to file://, http://, or unapproved hosts
+        self.assertEqual(
+            _validate_https_url("https://REST.UNIPROT.ORG:443/uniprotkb/P04637?format=json#frag"),
+            "https://rest.uniprot.org:443/uniprotkb/P04637?format=json",
+        )
+
+        # Redirect handler must refuse redirects to file://, http://, unapproved/malformed hosts, or non-443 ports
         handler = _SafeRedirectHandler()
         orig_req = urllib.request.Request("https://alphafold.ebi.ac.uk/api/prediction/P04637")
         for target in (
@@ -418,9 +510,52 @@ class TestOfflineDashboard(unittest.TestCase):
             "http://alphafold.ebi.ac.uk/files/test.pdb",
             "https://127.0.0.1/admin",
             "https://evil.example/pwn.pdb",
+            "https://169.254.169.254\\.ebi.ac.uk/latest/meta-data/",
+            "https://alphafold.ebi.ac.uk:8443/files/test.pdb",
         ):
             with self.subTest(redirect=target), self.assertRaises(urllib.error.URLError):
                 handler.redirect_request(orig_req, None, 302, "Found", {}, target)
+
+        # Allowed redirect must strip Proxy-Authorization, Authorization, and Cookie headers.
+        authed_req = urllib.request.Request(
+            "https://alphafold.ebi.ac.uk/api/prediction/P04637",
+            headers={
+                "Proxy-authorization": "Basic cHJveHk6c2VjcmV0",
+                "Authorization": "Bearer secret-token",
+                "Cookie": "sid=secret-cookie",
+                "User-Agent": "test-agent",
+            },
+        )
+        authed_req.add_unredirected_header("Proxy-Authorization", "Basic dW5yZWRpcmVjdGVk")
+        redirected = handler.redirect_request(
+            authed_req, None, 302, "Found", {}, "https://files.rcsb.org/download/1TUP.pdb"
+        )
+        self.assertIsNotNone(redirected)
+        for hdr_dict in (redirected.headers, redirected.unredirected_hdrs):
+            lowered = {k.lower() for k in hdr_dict}
+            self.assertNotIn("proxy-authorization", lowered)
+            self.assertNotIn("authorization", lowered)
+            self.assertNotIn("cookie", lowered)
+        self.assertEqual(redirected.headers.get("User-agent"), "test-agent")
+
+        # Warning logs for rejected URLs must omit userinfo credentials and query parameters.
+        with self.assertLogs("dashboard_builder", level="WARNING") as captured:
+            self.assertIsNone(
+                _http_get("https://alice:topsecret@rest.uniprot.org/uniprotkb/P04637?api_key=SECRET123", timeout=1.0)
+            )
+        joined_warnings = "\n".join(captured.output)
+        self.assertNotIn("topsecret", joined_warnings)
+        self.assertNotIn("SECRET123", joined_warnings)
+        self.assertIn("<REDACTED>@rest.uniprot.org/uniprotkb/P04637", joined_warnings)
+
+        # Bounded decompression supports double-gzipped responses and rejects decompression bombs.
+        payload_bytes = b"ATOM      1  CA  MET A   1\n"
+        self.assertEqual(
+            _decompress_response_bytes(gzip.compress(gzip.compress(payload_bytes)), "gzip", max_bytes=1024),
+            payload_bytes,
+        )
+        with self.assertRaises(ValueError):
+            _decompress_response_bytes(gzip.compress(b"A" * 2048), "gzip", max_bytes=128)
 
         # Non-positive or non-finite timeouts fail closed
         for bad_timeout in (0, -5.0, float("nan"), float("inf")):

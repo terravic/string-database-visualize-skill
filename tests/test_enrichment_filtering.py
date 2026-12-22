@@ -13,7 +13,13 @@ import tempfile
 import unittest
 
 from harness import live_string, read_tsv, run_cli
-from string_cli import filter_enrichment_records, filter_enrichment_rows
+from string_cli import (
+    _ENRICHMENT_SUMMARY_LIMIT,
+    _summarize_enrichment_records,
+    _summarize_enrichment_tsv_rows,
+    filter_enrichment_records,
+    filter_enrichment_rows,
+)
 
 SEED_GENES = ["TP53", "MDM2", "CDKN1A", "RB1", "ATM"]
 
@@ -117,6 +123,34 @@ class TestEnrichmentFilteringPureLogic(unittest.TestCase):
             filter_enrichment_records([{"category": None, "term": "GO:1", "fdr": 0.01}], category="none"),
             [],
         )
+
+    def test_summarize_enrichment_records_truncation_defaults_and_tsv_parity(self):
+        records = [
+            {"category": "KEGG", "term": "hsa04115", "fdr": 1.25e-5, "description": "p53 signaling"},
+            {"category": None, "term": "GO:0001", "fdr": "not-a-number"},
+            {"term": None, "description": None, "fdr": float("nan")},
+            {"category": "Process", "term": "GO:0003", "fdr": 10**400, "description": "overflow fdr"},
+            {"category": "Reactome", "term": "R-HSA-1", "fdr": 0.05, "description": "fifth entry"},
+            {"category": "Component", "term": "GO:EXTRA", "fdr": 0.1, "description": "truncated"},
+        ]
+        summary = _summarize_enrichment_records(records)
+        self.assertEqual(len(summary), _ENRICHMENT_SUMMARY_LIMIT)
+        self.assertEqual(summary[0], ("KEGG", "hsa04115", "1.25e-05", "p53 signaling"))
+        self.assertEqual(summary[1], ("N/A", "GO:0001", "1.00e+00", "N/A"))
+        self.assertEqual(summary[2], ("N/A", "N/A", "1.00e+00", "N/A"))
+        self.assertEqual(summary[3], ("Process", "GO:0003", "1.00e+00", "overflow fdr"))
+        self.assertEqual(summary[4], ("Reactome", "R-HSA-1", "5.00e-02", "fifth entry"))
+
+        # Parity between JSON and TSV summary helpers on equivalent rows.
+        tsv_summary = _summarize_enrichment_tsv_rows(self.HEADER, self._rows())
+        json_summary = _summarize_enrichment_records([
+            {"category": "KEGG", "term": "hsa04115", "fdr": 0.0001, "description": "p53 signaling pathway"},
+            {"category": "Process", "term": "GO:0006915", "fdr": 0.025, "description": "apoptotic process"},
+            {"category": "Process", "term": "GO:0008283", "fdr": 0.12, "description": "cell proliferation"},
+            {"category": "Reactome", "term": "R-HSA-5633007", "fdr": 0.005, "description": "Regulation of TP53 Activity"},
+            {"category": "Process", "term": "GO:BROKEN", "fdr": "not-a-number", "description": "malformed fdr"},
+        ])
+        self.assertEqual(json_summary, tsv_summary)
 
 
 @live_string
